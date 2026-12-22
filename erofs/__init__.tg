@@ -1,1 +1,1023 @@
-# erofs: public re-exports for tigr_erofs
+"""EROFS (Enhanced Read-Only File System) image reader in pure Tigr.
+
+Reads the images Android uses for system, vendor, product and odm: the
+superblock, compact and extended inodes, flat plain, flat inline, chunk based
+and LZ4 compressed data (full and compact lcluster indexes), directories,
+symlinks, device nodes and extended attributes. Nothing is loaded whole: an
+image is read through a `Reader`, either from a list of bytes or, with
+`erofs.files`, straight from a file one range at a time.
+
+    img = erofs_open(data)                 # list[int] of the whole image
+    for e in erofs_list_dir(img, img.root_nid): ...
+    nid = erofs_lookup(img, "etc/hosts")
+    data = erofs_read_all(img, erofs_inode(img, nid))
+
+Written from the EROFS on-disk format description (see LICENSE-UPSTREAM).
+"""
+
+
+# ---------------------------------------------------------------- constants
+
+EROFS_MAGIC: int = 0xE0F5E1E2
+SUPER_OFFSET: int = 1024
+
+S_IFMT: int = 0xF000
+S_IFSOCK: int = 0xC000
+S_IFLNK: int = 0xA000
+S_IFREG: int = 0x8000
+S_IFBLK: int = 0x6000
+S_IFDIR: int = 0x4000
+S_IFCHR: int = 0x2000
+S_IFIFO: int = 0x1000
+
+LAYOUT_FLAT_PLAIN: int = 0
+LAYOUT_COMPRESSED_FULL: int = 1
+LAYOUT_FLAT_INLINE: int = 2
+LAYOUT_COMPRESSED_COMPACT: int = 3
+LAYOUT_CHUNK_BASED: int = 4
+
+INCOMPAT_LZ4_0PADDING: int = 0x1
+INCOMPAT_COMPR_CFGS: int = 0x2
+INCOMPAT_BIG_PCLUSTER: int = 0x2
+INCOMPAT_CHUNKED_FILE: int = 0x4
+INCOMPAT_DEVICE_TABLE: int = 0x8
+INCOMPAT_COMPR_HEAD2: int = 0x8
+INCOMPAT_ZTAILPACKING: int = 0x10
+INCOMPAT_FRAGMENTS: int = 0x20
+INCOMPAT_DEDUPE: int = 0x20
+INCOMPAT_XATTR_PREFIXES: int = 0x40
+INCOMPAT_48BIT: int = 0x80
+
+COMPAT_SB_CHKSUM: int = 0x1
+COMPAT_MTIME: int = 0x2
+
+NULL_ADDR: int = 0xFFFFFFFF
+
+_crc_table: list[int] = []
+
+
+# ------------------------------------------------------------- byte helpers
+
+def _u16(b: list[int], p: int) -> int:
+    return b[p] | (b[p + 1] << 8)
+
+
+def _u32(b: list[int], p: int) -> int:
+    return b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)
+
+
+def _u64(b: list[int], p: int) -> int:
+    return _u32(b, p) | (_u32(b, p + 4) << 32)
+
+
+def _align(v: int, a: int) -> int:
+    return (v + a - 1) // a * a
+
+
+def utf8_decode(b: list[int]) -> str:
+    """Decode UTF-8 bytes; invalid bytes become their Latin-1 character."""
+    out: str = ""
+    i: int = 0
+    n: int = len(b)
+    while i < n:
+        c: int = b[i]
+        if c < 0x80:
+            out += chr(c)
+            i += 1
+        elif c >= 0xC2 and c < 0xE0 and i + 1 < n and (b[i + 1] & 0xC0) == 0x80:
+            out += chr(((c & 0x1F) << 6) | (b[i + 1] & 0x3F))
+            i += 2
+        elif c >= 0xE0 and c < 0xF0 and i + 2 < n and (b[i + 1] & 0xC0) == 0x80 and (b[i + 2] & 0xC0) == 0x80:
+            out += chr(((c & 0x0F) << 12) | ((b[i + 1] & 0x3F) << 6) | (b[i + 2] & 0x3F))
+            i += 3
+        elif c >= 0xF0 and c < 0xF5 and i + 3 < n and (b[i + 1] & 0xC0) == 0x80 and (b[i + 2] & 0xC0) == 0x80 and (b[i + 3] & 0xC0) == 0x80:
+            out += chr(((c & 0x07) << 18) | ((b[i + 1] & 0x3F) << 12) | ((b[i + 2] & 0x3F) << 6) | (b[i + 3] & 0x3F))
+            i += 4
+        else:
+            out += chr(c)
+            i += 1
+    return out
+
+
+def utf8_encode(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        c: int = ord(ch)
+        if c < 0x80:
+            out.append(c)
+        elif c < 0x800:
+            out.append(0xC0 | (c >> 6))
+            out.append(0x80 | (c & 0x3F))
+        elif c < 0x10000:
+            out.append(0xE0 | (c >> 12))
+            out.append(0x80 | ((c >> 6) & 0x3F))
+            out.append(0x80 | (c & 0x3F))
+        else:
+            out.append(0xF0 | (c >> 18))
+            out.append(0x80 | ((c >> 12) & 0x3F))
+            out.append(0x80 | ((c >> 6) & 0x3F))
+            out.append(0x80 | (c & 0x3F))
+    return out
+
+
+# ------------------------------------------------------------------- crc32c
+
+def _crc_init() -> None:
+    if len(_crc_table) > 0:
+        return
+    n: int = 0
+    while n < 256:
+        c: int = n
+        k: int = 0
+        while k < 8:
+            if (c & 1) != 0:
+                c = (c >> 1) ^ 0x82F63B78
+            else:
+                c = c >> 1
+            k += 1
+        _crc_table.append(c)
+        n += 1
+
+
+def crc32c_raw(seed: int, data: list[int], start: int, end: int) -> int:
+    """CRC-32C (Castagnoli) update without the final inversion, the way the
+    Linux crc32c() helper works. EROFS uses seed 0xFFFFFFFF."""
+    _crc_init()
+    c: int = seed & 0xFFFFFFFF
+    i: int = start
+    while i < end:
+        c = _crc_table[(c ^ data[i]) & 255] ^ (c >> 8)
+        i += 1
+    return c
+
+
+# --------------------------------------------------------------------- lz4
+
+def lz4_block_decompress(src: list[int], start: int, end: int, dest_size: int) -> list[int]:
+    """Decode one raw LZ4 block from `src[start:end]` into exactly `dest_size`
+    bytes. Raises ValueError for malformed or truncated input."""
+    out: list[int] = [0] * dest_size
+    o: int = 0
+    i: int = start
+    while o < dest_size:
+        if i >= end:
+            raise ValueError("erofs: lz4 input ends early")
+        token: int = src[i]
+        i += 1
+        lit: int = token >> 4
+        if lit == 15:
+            more: int = 255
+            while more == 255:
+                if i >= end:
+                    raise ValueError("erofs: lz4 literal length is cut off")
+                more = src[i]
+                i += 1
+                lit += more
+        if i + lit > end or o + lit > dest_size:
+            raise ValueError("erofs: lz4 literal run is out of range")
+        j: int = 0
+        while j < lit:
+            out[o + j] = src[i + j]
+            j += 1
+        i += lit
+        o += lit
+        if o >= dest_size:
+            break
+        if i + 2 > end:
+            raise ValueError("erofs: lz4 match offset is cut off")
+        dist: int = src[i] | (src[i + 1] << 8)
+        i += 2
+        if dist == 0 or dist > o:
+            raise ValueError("erofs: lz4 match offset is invalid")
+        mlen: int = (token & 15) + 4
+        if (token & 15) == 15:
+            more2: int = 255
+            while more2 == 255:
+                if i >= end:
+                    raise ValueError("erofs: lz4 match length is cut off")
+                more2 = src[i]
+                i += 1
+                mlen += more2
+        if o + mlen > dest_size:
+            raise ValueError("erofs: lz4 match runs past the output")
+        k: int = 0
+        while k < mlen:
+            out[o + k] = out[o + k - dist]
+            k += 1
+        o += mlen
+    return out
+
+
+# ------------------------------------------------------------------- reader
+
+class Reader:
+    """Random access to the bytes of an image. This base class serves a list
+    of bytes; `erofs.files.FileReader` serves a file."""
+    data: list[int]
+
+    def __init__(self, data: list[int]) -> None:
+        self.data = data
+
+    def size(self) -> int:
+        return len(self.data)
+
+    def read(self, off: int, n: int) -> list[int]:
+        if off < 0 or n < 0 or off + n > len(self.data):
+            raise ValueError("erofs: read past the end of the image")
+        return self.data[off:off + n]
+
+
+class ErofsImage:
+    rd: Reader
+    image_size: int
+    blkbits: int
+    blksz: int
+    root_nid: int
+    meta_blk: int
+    xattr_blk: int
+    blocks: int
+    inos: int
+    build_time: int
+    feature_compat: int
+    feature_incompat: int
+    volume_name: str
+    uuid: list[int]
+    checksum: int
+    checksum_ok: bool
+    available_algs: int
+    extra_devices: int
+    xattr_prefix_count: int
+    xattr_prefix_start: int
+    packed_nid: int
+
+    def __init__(self) -> None:
+        self.image_size = 0
+        self.blkbits = 12
+        self.blksz = 4096
+        self.root_nid = 0
+        self.meta_blk = 0
+        self.xattr_blk = 0
+        self.blocks = 0
+        self.inos = 0
+        self.build_time = 0
+        self.feature_compat = 0
+        self.feature_incompat = 0
+        self.volume_name = ""
+        self.uuid = []
+        self.checksum = 0
+        self.checksum_ok = False
+        self.available_algs = 0
+        self.extra_devices = 0
+        self.xattr_prefix_count = 0
+        self.xattr_prefix_start = 0
+        self.packed_nid = 0
+
+
+class ZHead:
+    """One compressed extent (pcluster) of a compressed file."""
+    start: int
+    end: int
+    kind: int
+    alg: int
+    pblk: int
+    cblks: int
+
+    def __init__(self) -> None:
+        self.start = 0
+        self.end = 0
+        self.kind = 0
+        self.alg = 0
+        self.pblk = 0
+        self.cblks = 1
+
+
+class ErofsInode:
+    nid: int
+    off: int
+    extended: bool
+    layout: int
+    xcount: int
+    mode: int
+    nlink: int
+    size: int
+    uid: int
+    gid: int
+    mtime: int
+    mtime_nsec: int
+    ino: int
+    iu: int
+    isize: int
+    xsize: int
+    data_off: int
+    zheads: list[ZHead]
+    zloaded: bool
+
+    def __init__(self) -> None:
+        self.nid = 0
+        self.off = 0
+        self.extended = False
+        self.layout = 0
+        self.xcount = 0
+        self.mode = 0
+        self.nlink = 1
+        self.size = 0
+        self.uid = 0
+        self.gid = 0
+        self.mtime = 0
+        self.mtime_nsec = 0
+        self.ino = 0
+        self.iu = 0
+        self.isize = 32
+        self.xsize = 0
+        self.data_off = 0
+        self.zheads = []
+        self.zloaded = False
+
+
+class ErofsEntry:
+    name: str
+    nid: int
+    ftype: int
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.nid = 0
+        self.ftype = 0
+
+
+class ErofsXattr:
+    name: str
+    value: list[int]
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.value = []
+
+
+class ErofsNode:
+    """One file of the tree produced by `erofs_walk`."""
+    path: str
+    nid: int
+    kind: str
+    mode: int
+    uid: int
+    gid: int
+    size: int
+    mtime: int
+    nlink: int
+    target: str
+    rdev: int
+
+    def __init__(self) -> None:
+        self.path = ""
+        self.nid = 0
+        self.kind = "file"
+        self.mode = 0
+        self.uid = 0
+        self.gid = 0
+        self.size = 0
+        self.mtime = 0
+        self.nlink = 1
+        self.target = ""
+        self.rdev = 0
+
+
+# --------------------------------------------------------------- superblock
+
+def erofs_open_reader(rd: Reader) -> ErofsImage:
+    """Open an image served by `rd`. Raises ValueError when the data is not an
+    EROFS image or uses a feature this reader does not know."""
+    total: int = rd.size()
+    if total < SUPER_OFFSET + 128:
+        raise ValueError("erofs: image is too small")
+    b: list[int] = rd.read(SUPER_OFFSET, 128)
+    if _u32(b, 0) != EROFS_MAGIC:
+        raise ValueError("erofs: bad superblock magic")
+    img: ErofsImage = ErofsImage()
+    img.rd = rd
+    img.image_size = total
+    img.checksum = _u32(b, 4)
+    img.feature_compat = _u32(b, 8)
+    img.blkbits = b[12]
+    if img.blkbits < 9 or img.blkbits > 16:
+        raise ValueError("erofs: unsupported block size bits " + str(img.blkbits))
+    img.blksz = 1 << img.blkbits
+    img.root_nid = _u16(b, 14)
+    img.inos = _u64(b, 16)
+    img.build_time = _u64(b, 24)
+    img.blocks = _u32(b, 36)
+    img.meta_blk = _u32(b, 40)
+    img.xattr_blk = _u32(b, 44)
+    img.uuid = b[48:64]
+    nm: list[int] = []
+    k: int = 64
+    while k < 80 and b[k] != 0:
+        nm.append(b[k])
+        k += 1
+    img.volume_name = utf8_decode(nm)
+    img.feature_incompat = _u32(b, 80)
+    img.available_algs = _u16(b, 84)
+    img.extra_devices = _u16(b, 86)
+    img.xattr_prefix_count = b[91]
+    img.xattr_prefix_start = _u32(b, 92)
+    img.packed_nid = _u64(b, 96)
+    if (img.feature_incompat & INCOMPAT_48BIT) != 0:
+        raise ValueError("erofs: 48-bit block addressing is not supported")
+    if (img.feature_compat & COMPAT_SB_CHKSUM) != 0 and total >= img.blksz:
+        blk: list[int] = rd.read(SUPER_OFFSET, img.blksz - SUPER_OFFSET)
+        blk[4] = 0
+        blk[5] = 0
+        blk[6] = 0
+        blk[7] = 0
+        img.checksum_ok = crc32c_raw(0xFFFFFFFF, blk, 0, len(blk)) == img.checksum
+    return img
+
+
+def erofs_open(data: list[int]) -> ErofsImage:
+    """Open an image held in memory."""
+    return erofs_open_reader(Reader(data))
+
+
+# ------------------------------------------------------------------- inodes
+
+def erofs_kind(mode: int) -> str:
+    t: int = mode & S_IFMT
+    if t == S_IFREG:
+        return "file"
+    if t == S_IFDIR:
+        return "dir"
+    if t == S_IFLNK:
+        return "symlink"
+    if t == S_IFCHR:
+        return "chardev"
+    if t == S_IFBLK:
+        return "blockdev"
+    if t == S_IFIFO:
+        return "fifo"
+    if t == S_IFSOCK:
+        return "socket"
+    return "unknown"
+
+
+def erofs_rdev(ino: ErofsInode) -> int:
+    """Device number of a character/block device, as (major << 20) | minor."""
+    d: int = ino.iu
+    major: int = (d & 0xFFF00) >> 8
+    minor: int = (d & 0xFF) | ((d >> 12) & 0xFFF00)
+    return (major << 20) | minor
+
+
+def erofs_inode(img: ErofsImage, nid: int) -> ErofsInode:
+    """Load inode `nid`. Raises ValueError when it lies outside the image."""
+    off: int = (img.meta_blk << img.blkbits) + nid * 32
+    if nid < 0 or off + 32 > img.image_size:
+        raise ValueError("erofs: inode " + str(nid) + " is outside the image")
+    head: list[int] = img.rd.read(off, 32)
+    fmt: int = _u16(head, 0)
+    ino: ErofsInode = ErofsInode()
+    ino.nid = nid
+    ino.off = off
+    ino.layout = (fmt >> 1) & 7
+    ino.xcount = _u16(head, 2)
+    ino.mode = _u16(head, 4)
+    if (fmt & 1) == 0:
+        ino.extended = False
+        ino.isize = 32
+        ino.nlink = _u16(head, 6)
+        ino.size = _u32(head, 8)
+        ino.iu = _u32(head, 16)
+        ino.ino = _u32(head, 20)
+        ino.uid = _u16(head, 24)
+        ino.gid = _u16(head, 26)
+        ino.mtime = img.build_time
+    else:
+        if off + 64 > img.image_size:
+            raise ValueError("erofs: extended inode " + str(nid) + " is cut off")
+        ino.extended = True
+        ino.isize = 64
+        ext: list[int] = img.rd.read(off + 32, 32)
+        ino.size = _u64(head, 8)
+        ino.iu = _u32(head, 16)
+        ino.ino = _u32(head, 20)
+        ino.uid = _u32(head, 24)
+        ino.gid = _u32(head, 28)
+        ino.mtime = _u64(ext, 0)
+        ino.mtime_nsec = _u32(ext, 8)
+        ino.nlink = _u32(ext, 12)
+    if ino.xcount > 0:
+        ino.xsize = 12 + (ino.xcount - 1) * 4
+    ino.data_off = off + ino.isize + ino.xsize
+    if ino.layout > 4:
+        raise ValueError("erofs: inode " + str(nid) + " has an unknown data layout " + str(ino.layout))
+    return ino
+
+
+# ----------------------------------------------------- compressed file maps
+
+def _zload(img: ErofsImage, ino: ErofsInode) -> None:
+    """Build the list of compressed extents of `ino` (once)."""
+    if ino.zloaded:
+        return
+    ino.zheads = []
+    ino.zloaded = True
+    if ino.size == 0:
+        return
+    hoff: int = _align(ino.data_off, 8)
+    if hoff + 8 > img.image_size:
+        raise ValueError("erofs: compression header is outside the image")
+    h: list[int] = img.rd.read(hoff, 8)
+    advise: int = _u16(h, 4)
+    algtype: int = h[6]
+    clusterbits: int = h[7]
+    if (advise & 0x28) != 0:
+        raise ValueError("erofs: tail packing and fragments in compressed files are not supported")
+    lbits: int = (clusterbits & 7) + img.blkbits
+    lsize: int = 1 << lbits
+    total: int = (ino.size + lsize - 1) // lsize
+    ebase: int = hoff + 8
+    if ino.layout == LAYOUT_COMPRESSED_FULL:
+        ebase = hoff + 16
+    cblk_flag: int = 0x800
+    idx: list[int] = []
+    init4: int = 0
+    c2: int = 0
+    lobits: int = lbits
+    if lobits < 12:
+        lobits = 12
+    if ino.layout == LAYOUT_COMPRESSED_FULL:
+        need: int = total * 8
+        if ebase + need > img.image_size:
+            raise ValueError("erofs: lcluster index is outside the image")
+        idx = img.rd.read(ebase, need)
+    else:
+        init4 = ((32 - (ebase % 32)) // 4) & 7
+        if (advise & 0x1) != 0 and init4 < total:
+            c2 = ((total - init4) // 16) * 16
+        rest: int = total - init4 - c2
+        if rest < 0:
+            rest = 0
+        need2: int = init4 * 4 + c2 * 2 + rest * 4 + 16
+        if ebase + need2 > img.image_size:
+            need2 = img.image_size - ebase
+        idx = img.rd.read(ebase, need2)
+        pad: int = 0
+        while pad < 16:
+            idx.append(0)
+            pad += 1
+    heads: list[ZHead] = []
+    prev: ZHead = ZHead()
+    have_prev: bool = False
+    after_head: bool = False
+    lcn: int = 0
+    while lcn < total:
+        typ: int = 0
+        lo: int = 0
+        blkaddr: int = 0
+        if ino.layout == LAYOUT_COMPRESSED_FULL:
+            p: int = lcn * 8
+            typ = _u16(idx, p) & 3
+            if typ == 2:
+                lo = _u16(idx, p + 4)
+            else:
+                lo = _u16(idx, p + 2)
+                blkaddr = _u32(idx, p + 4)
+        else:
+            # position of the entry and the pack it lives in
+            lc: int = lcn
+            pos: int = 0
+            shift: int = 2
+            if lc < init4:
+                pos = lc * 4
+            else:
+                lc -= init4
+                pos = init4 * 4
+                if lc < c2:
+                    shift = 1
+                    pos += lc * 2
+                else:
+                    lc -= c2
+                    pos += c2 * 2
+                    pos += lc * 4
+            vcnt: int = 2
+            if shift == 1:
+                vcnt = 16
+            psz: int = vcnt << shift
+            if shift == 1 and lbits > 12:
+                raise ValueError("erofs: 2-byte compact indexes need clusters of 4096 bytes or less")
+            if shift == 2 and lbits > 14:
+                raise ValueError("erofs: compact indexes need clusters of 16384 bytes or less")
+            encbits: int = (psz - 4) * 8 // vcnt
+            abs_pos: int = ebase + pos
+            eofs: int = abs_pos % img.blksz
+            base: int = (eofs // psz) * psz
+            pbase: int = pos - (eofs - base)
+            i: int = (eofs - base) >> shift
+            bitpos: int = encbits * i
+            v: int = _u32(idx, pbase + (bitpos >> 3)) >> (bitpos & 7)
+            lo = v & ((1 << lobits) - 1)
+            typ = (v >> lobits) & 3
+            if typ != 2:
+                # block address of a head: base of the pack plus the heads before it
+                nblk: int = 1
+                j: int = i
+                while j > 0:
+                    j -= 1
+                    bp2: int = encbits * j
+                    v2: int = _u32(idx, pbase + (bp2 >> 3)) >> (bp2 & 7)
+                    lo2: int = v2 & ((1 << lobits) - 1)
+                    t2: int = (v2 >> lobits) & 3
+                    if t2 == 2:
+                        if (lo2 & cblk_flag) != 0:
+                            lo2 = 1
+                        j -= lo2
+                    if j >= 0:
+                        nblk += 1
+                blkaddr = _u32(idx, pbase + psz - 4) + nblk
+        if typ == 2:
+            # a non head lcluster: the first one after a head can carry the block count
+            if have_prev and after_head and (lo & cblk_flag) != 0:
+                prev.cblks = lo & (cblk_flag - 1)
+                if prev.cblks == 0:
+                    raise ValueError("erofs: compressed block count is zero")
+            after_head = False
+            lcn += 1
+            continue
+        if lo >= lsize:
+            raise ValueError("erofs: lcluster offset is out of range")
+        hd: ZHead = ZHead()
+        hd.kind = typ
+        hd.start = lcn * lsize + lo
+        hd.end = -1
+        if typ == 1:
+            hd.alg = algtype & 15
+        elif typ == 3:
+            hd.alg = algtype >> 4
+        if have_prev:
+            prev.end = hd.start
+            if ino.layout == LAYOUT_COMPRESSED_FULL:
+                hd.pblk = blkaddr
+            else:
+                hd.pblk = prev.pblk + prev.cblks
+        else:
+            hd.pblk = blkaddr
+        heads.append(hd)
+        prev = hd
+        have_prev = True
+        after_head = True
+        lcn += 1
+    if len(heads) > 0:
+        heads[len(heads) - 1].end = ino.size
+    ino.zheads = heads
+    if len(heads) > 0 and heads[0].start != 0:
+        raise ValueError("erofs: compressed file does not start with a head lcluster")
+
+
+def _zdecode(img: ErofsImage, ino: ErofsInode, h: ZHead) -> list[int]:
+    """Decompressed bytes of one extent."""
+    want: int = h.end - h.start
+    if want < 0:
+        raise ValueError("erofs: compressed extent has a negative size")
+    cbytes: int = h.cblks * img.blksz
+    pos: int = h.pblk * img.blksz
+    if pos + cbytes > img.image_size:
+        cbytes = img.image_size - pos
+    if cbytes <= 0:
+        raise ValueError("erofs: compressed extent is outside the image")
+    raw: list[int] = img.rd.read(pos, cbytes)
+    if h.kind == 0:
+        if want > len(raw):
+            raise ValueError("erofs: plain extent is longer than its blocks")
+        return raw[0:want]
+    if h.alg != 0:
+        raise ValueError("erofs: compression algorithm " + str(h.alg) + " is not supported (only LZ4)")
+    margin: int = 0
+    if (img.feature_incompat & INCOMPAT_LZ4_0PADDING) != 0:
+        while margin < len(raw) and raw[margin] == 0:
+            margin += 1
+    return lz4_block_decompress(raw, margin, len(raw), want)
+
+
+def _zread(img: ErofsImage, ino: ErofsInode, off: int, n: int) -> list[int]:
+    _zload(img, ino)
+    heads: list[ZHead] = ino.zheads
+    # binary search for the extent that holds `off`
+    lo: int = 0
+    hi: int = len(heads) - 1
+    while lo < hi:
+        mid: int = (lo + hi + 1) // 2
+        if heads[mid].start <= off:
+            lo = mid
+        else:
+            hi = mid - 1
+    out: list[int] = []
+    k: int = lo
+    end: int = off + n
+    while k < len(heads) and heads[k].start < end:
+        hd: ZHead = heads[k]
+        piece: list[int] = _zdecode(img, ino, hd)
+        a: int = off - hd.start
+        if a < 0:
+            a = 0
+        z: int = end - hd.start
+        if z > len(piece):
+            z = len(piece)
+        j: int = a
+        while j < z:
+            out.append(piece[j])
+            j += 1
+        k += 1
+    if len(out) != n:
+        raise ValueError("erofs: compressed file map does not cover the file")
+    return out
+
+
+# --------------------------------------------------------------- file data
+
+def erofs_read(img: ErofsImage, ino: ErofsInode, off: int, n: int) -> list[int]:
+    """Read up to `n` bytes of the data of `ino` from `off` (clamped to the
+    file size). For a directory this is the raw directory blocks."""
+    if off < 0 or n < 0:
+        raise ValueError("erofs: negative read range")
+    if off >= ino.size:
+        return []
+    if off + n > ino.size:
+        n = ino.size - off
+    if n == 0:
+        return []
+    lay: int = ino.layout
+    if lay == LAYOUT_FLAT_PLAIN:
+        return img.rd.read(ino.iu * img.blksz + off, n)
+    if lay == LAYOUT_FLAT_INLINE:
+        full: int = (ino.size // img.blksz) * img.blksz
+        if off + n <= full:
+            return img.rd.read(ino.iu * img.blksz + off, n)
+        out: list[int] = []
+        if off < full:
+            out = img.rd.read(ino.iu * img.blksz + off, full - off)
+            n -= full - off
+            off = full
+        tail: list[int] = img.rd.read(ino.data_off + (off - full), n)
+        for x in tail:
+            out.append(x)
+        return out
+    if lay == LAYOUT_CHUNK_BASED:
+        return _read_chunks(img, ino, off, n)
+    return _zread(img, ino, off, n)
+
+
+def _read_chunks(img: ErofsImage, ino: ErofsInode, off: int, n: int) -> list[int]:
+    info: int = ino.iu & 0xFFFF
+    chunkbits: int = (info & 0x1F) + img.blkbits
+    indexes: bool = (info & 0x20) != 0
+    unit: int = 4
+    if indexes:
+        unit = 8
+    csize: int = 1 << chunkbits
+    table: int = _align(ino.data_off, unit)
+    out: list[int] = []
+    pos: int = off
+    end: int = off + n
+    while pos < end:
+        cn: int = pos >> chunkbits
+        within: int = pos - (cn << chunkbits)
+        take: int = csize - within
+        if take > end - pos:
+            take = end - pos
+        e: list[int] = img.rd.read(table + cn * unit, unit)
+        blk: int = 0
+        dev: int = 0
+        if indexes:
+            dev = _u16(e, 2)
+            blk = _u32(e, 4)
+        else:
+            blk = _u32(e, 0)
+        if blk == NULL_ADDR:
+            out_hole: list[int] = [0] * take
+            for z in out_hole:
+                out.append(z)
+        else:
+            if dev != 0:
+                raise ValueError("erofs: files on extra devices are not supported")
+            piece: list[int] = img.rd.read(blk * img.blksz + within, take)
+            for y in piece:
+                out.append(y)
+        pos += take
+    return out
+
+
+def erofs_read_all(img: ErofsImage, ino: ErofsInode) -> list[int]:
+    """The whole data of an inode. Only for small files; use `erofs_read` in
+    pieces for big ones."""
+    return erofs_read(img, ino, 0, ino.size)
+
+
+def erofs_readlink(img: ErofsImage, ino: ErofsInode) -> str:
+    if (ino.mode & S_IFMT) != S_IFLNK:
+        raise ValueError("erofs: not a symbolic link")
+    if ino.size > 65536:
+        raise ValueError("erofs: symbolic link target is too long")
+    return utf8_decode(erofs_read_all(img, ino))
+
+
+# -------------------------------------------------------------- directories
+
+def erofs_dir_entries(img: ErofsImage, ino: ErofsInode) -> list[ErofsEntry]:
+    """All entries of a directory including `.` and `..`, in stored order."""
+    if (ino.mode & S_IFMT) != S_IFDIR:
+        raise ValueError("erofs: not a directory")
+    out: list[ErofsEntry] = []
+    bs: int = img.blksz
+    nblk: int = (ino.size + bs - 1) // bs
+    bi: int = 0
+    while bi < nblk:
+        valid: int = ino.size - bi * bs
+        if valid > bs:
+            valid = bs
+        blk: list[int] = erofs_read(img, ino, bi * bs, valid)
+        if len(blk) < 12:
+            raise ValueError("erofs: directory block is too short")
+        first: int = _u16(blk, 8)
+        if first % 12 != 0 or first < 12 or first > valid:
+            raise ValueError("erofs: bad directory block")
+        cnt: int = first // 12
+        di: int = 0
+        while di < cnt:
+            p: int = di * 12
+            nameoff: int = _u16(blk, p + 8)
+            nend: int = valid
+            if di + 1 < cnt:
+                nend = _u16(blk, p + 12 + 8)
+            if nameoff < first or nameoff > nend or nend > valid:
+                raise ValueError("erofs: bad directory entry name offset")
+            if di + 1 == cnt:
+                while nend > nameoff and blk[nend - 1] == 0:
+                    nend -= 1
+            en: ErofsEntry = ErofsEntry()
+            en.nid = _u64(blk, p)
+            en.ftype = blk[p + 10]
+            en.name = utf8_decode(blk[nameoff:nend])
+            out.append(en)
+            di += 1
+        bi += 1
+    return out
+
+
+def erofs_list_dir(img: ErofsImage, nid: int) -> list[ErofsEntry]:
+    """Entries of directory `nid` without `.` and `..`."""
+    out: list[ErofsEntry] = []
+    for e in erofs_dir_entries(img, erofs_inode(img, nid)):
+        if e.name != "." and e.name != "..":
+            out.append(e)
+    return out
+
+
+def erofs_lookup(img: ErofsImage, path: str) -> int:
+    """Node id of `path` ("etc/hosts", leading slash allowed; symlinks are not
+    followed), or -1 when it does not exist."""
+    nid: int = img.root_nid
+    for part in path.split("/"):
+        if part == "" or part == ".":
+            continue
+        cur: ErofsInode = erofs_inode(img, nid)
+        if (cur.mode & S_IFMT) != S_IFDIR:
+            return -1
+        found: int = -1
+        for e in erofs_dir_entries(img, cur):
+            if e.name == part:
+                found = e.nid
+                break
+        if found < 0:
+            return -1
+        nid = found
+    return nid
+
+
+# ------------------------------------------------------------------ xattrs
+
+def _xattr_prefix(idx: int) -> str:
+    if idx == 1:
+        return "user."
+    if idx == 2:
+        return "system.posix_acl_access"
+    if idx == 3:
+        return "system.posix_acl_default"
+    if idx == 4:
+        return "trusted."
+    if idx == 5:
+        return "lustre."
+    if idx == 6:
+        return "security."
+    return "erofs.prefix" + str(idx) + "."
+
+
+def _xattr_entry(img: ErofsImage, pos: int, limit: int, out: list[ErofsXattr]) -> int:
+    """Parse the entry at absolute `pos`; returns the position after it."""
+    if pos + 4 > limit:
+        raise ValueError("erofs: extended attribute is cut off")
+    h: list[int] = img.rd.read(pos, 4)
+    nlen: int = h[0]
+    idx: int = h[1]
+    vsz: int = _u16(h, 2)
+    if pos + 4 + nlen + vsz > img.image_size:
+        raise ValueError("erofs: extended attribute is outside the image")
+    nm: list[int] = []
+    if nlen > 0:
+        nm = img.rd.read(pos + 4, nlen)
+    val: list[int] = []
+    if vsz > 0:
+        val = img.rd.read(pos + 4 + nlen, vsz)
+    x: ErofsXattr = ErofsXattr()
+    x.name = _xattr_prefix(idx & 0x7F) + utf8_decode(nm)
+    x.value = val
+    out.append(x)
+    return pos + _align(4 + nlen + vsz, 4)
+
+
+def erofs_xattrs(img: ErofsImage, ino: ErofsInode) -> list[ErofsXattr]:
+    """Extended attributes of an inode (security.selinux, capability, ...).
+    Names with a long prefix from the prefix table keep a placeholder prefix."""
+    out: list[ErofsXattr] = []
+    if ino.xcount == 0:
+        return out
+    base: int = ino.off + ino.isize
+    h: list[int] = img.rd.read(base, 12)
+    shared: int = h[4]
+    p: int = base + 12
+    s: int = 0
+    while s < shared:
+        sid: list[int] = img.rd.read(p, 4)
+        spos: int = (img.xattr_blk << img.blkbits) + _u32(sid, 0) * 4
+        _xattr_entry(img, spos, img.image_size, out)
+        p += 4
+        s += 1
+    end: int = base + ino.xsize
+    while p + 4 <= end:
+        first: list[int] = img.rd.read(p, 4)
+        if first[0] == 0 and first[1] == 0 and _u16(first, 2) == 0:
+            break
+        p = _xattr_entry(img, p, end, out)
+    return out
+
+
+# -------------------------------------------------------------------- tree
+
+def erofs_walk(img: ErofsImage) -> list[ErofsNode]:
+    """Every node of the image in depth-first order, root first (path "")."""
+    nodes: list[ErofsNode] = []
+    stack_nid: list[int] = [img.root_nid]
+    stack_path: list[str] = [""]
+    seen: dict[int, bool] = {}
+    while len(stack_nid) > 0:
+        nid: int = stack_nid[len(stack_nid) - 1]
+        path: str = stack_path[len(stack_path) - 1]
+        stack_nid = stack_nid[0:len(stack_nid) - 1]
+        stack_path = stack_path[0:len(stack_path) - 1]
+        ino: ErofsInode = erofs_inode(img, nid)
+        nd: ErofsNode = ErofsNode()
+        nd.path = path
+        nd.nid = nid
+        nd.mode = ino.mode & 0xFFF
+        nd.kind = erofs_kind(ino.mode)
+        nd.uid = ino.uid
+        nd.gid = ino.gid
+        nd.size = ino.size
+        nd.mtime = ino.mtime
+        nd.nlink = ino.nlink
+        if nd.kind == "symlink":
+            nd.target = erofs_readlink(img, ino)
+        elif nd.kind == "chardev" or nd.kind == "blockdev":
+            nd.rdev = erofs_rdev(ino)
+        nodes.append(nd)
+        if nd.kind == "dir":
+            if nid in seen:
+                raise ValueError("erofs: directory loop at " + path)
+            seen[nid] = True
+            kids: list[ErofsEntry] = erofs_list_dir(img, nid)
+            # push in reverse so the first entry is visited first
+            ki: int = len(kids) - 1
+            while ki >= 0:
+                kp: str = kids[ki].name
+                if path != "":
+                    kp = path + "/" + kids[ki].name
+                stack_nid.append(kids[ki].nid)
+                stack_path.append(kp)
+                ki -= 1
+    return nodes
+
+
+def erofs_summary(img: ErofsImage) -> str:
+    s: str = "EROFS blocksize=" + str(img.blksz) + " blocks=" + str(img.blocks) + " inodes=" + str(img.inos)
+    s += " root_nid=" + str(img.root_nid) + " meta_blkaddr=" + str(img.meta_blk) + " name='" + img.volume_name + "'"
+    s += " compat=0x" + _hex(img.feature_compat) + " incompat=0x" + _hex(img.feature_incompat)
+    return s
+
+
+def _hex(v: int) -> str:
+    digits: str = "0123456789abcdef"
+    if v == 0:
+        return "0"
+    s: str = ""
+    while v > 0:
+        s = digits[v & 15] + s
+        v = v >> 4
+    return s

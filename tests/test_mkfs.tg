@@ -1,0 +1,209 @@
+from erofs import ErofsImage, ErofsInode, ErofsEntry, ErofsXattr, ErofsNode
+from erofs import erofs_open, erofs_inode, erofs_list_dir, erofs_lookup, erofs_read_all, erofs_read, erofs_readlink, erofs_xattrs, erofs_walk, erofs_rdev
+from erofs.mkfs import MkNode, MkOptions, mk_dir, mk_file, mk_symlink, mk_special, mk_add, mk_xattr, erofs_build, lz4_block_compress
+from erofs import lz4_block_decompress
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def text(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+
+def pattern(n: int, seed: int) -> list[int]:
+    """Compressible text-like data."""
+    out: list[int] = []
+    words: list[str] = ["android", "system", "vendor", "erofs ", "lib64/", "framework", "\n", "selinux", "0123456789"]
+    s: int = seed
+    while len(out) < n:
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        w: str = words[(s >> 8) % len(words)]
+        for ch in w:
+            out.append(ord(ch))
+    return out[0:n]
+
+
+def noise(n: int, seed: int) -> list[int]:
+    """Incompressible data."""
+    out: list[int] = []
+    s: int = seed
+    while len(out) < n:
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        out.append((s >> 15) & 255)
+    return out
+
+
+def tree() -> MkNode:
+    root: MkNode = mk_dir("")
+    mk_add(root, mk_file("small.txt", text("hello erofs")))
+    mk_add(root, mk_file("empty", []))
+    mk_add(root, mk_file("exact4096", noise(4096, 1)))
+    mk_add(root, mk_file("medium", noise(6000, 2), 493, 1000, 1001))
+    mk_add(root, mk_file("big_text", pattern(150000, 3)))
+    mk_add(root, mk_file("big_noise", noise(20000, 4)))
+    mk_add(root, mk_file("zeros", [0] * 100000))
+    mk_add(root, mk_file("huge_text", pattern(400000, 11)))
+    sysd: MkNode = mk_dir("system", 493)
+    mk_add(root, sysd)
+    mk_add(sysd, mk_file("build.prop", pattern(3000, 5)))
+    mk_add(sysd, mk_symlink("bin", "/system/xbin"))
+    sub: MkNode = mk_dir("etc")
+    mk_add(sysd, sub)
+    mk_add(sub, mk_file("hosts", text("127.0.0.1 localhost\n")))
+    mk_xattr(sub, "security.selinux", text("u:object_r:system_file:s0"))
+    mk_xattr(sub, "user.note", text("x"))
+    mk_add(sub, mk_special("null", "chardev", (1 << 20) | 3))
+    mk_add(sub, mk_special("fifo1", "fifo"))
+    # many entries so the directory needs several blocks
+    many: MkNode = mk_dir("many")
+    mk_add(root, many)
+    i: int = 0
+    while i < 400:
+        mk_add(many, mk_file("file_with_a_fairly_long_name_" + str(i), text("n" + str(i))))
+        i += 1
+    return root
+
+
+def check(img: list[int], label: str, compressed: bool) -> None:
+    e: ErofsImage = erofs_open(img)
+    t.ok(e.checksum_ok, label + ": checksum")
+    t.ok(e.blocks * 4096 == len(img), label + ": block count")
+    nodes: list[ErofsNode] = erofs_walk(e)
+    t.ok(len(nodes) == e.inos, label + ": inode count " + str(len(nodes)) + " vs " + str(e.inos))
+    n: int = erofs_lookup(e, "small.txt")
+    t.ok(erofs_read_all(e, erofs_inode(e, n)) == text("hello erofs"), label + ": small file")
+    t.ok(erofs_inode(e, erofs_lookup(e, "empty")).size == 0, label + ": empty file")
+    t.ok(erofs_read_all(e, erofs_inode(e, erofs_lookup(e, "exact4096"))) == noise(4096, 1), label + ": exact block file")
+    med: ErofsInode = erofs_inode(e, erofs_lookup(e, "medium"))
+    t.ok(erofs_read_all(e, med) == noise(6000, 2) and med.uid == 1000 and med.gid == 1001 and (med.mode & 0xFFF) == 493, label + ": medium file and owner")
+    bt: ErofsInode = erofs_inode(e, erofs_lookup(e, "big_text"))
+    t.ok(erofs_read_all(e, bt) == pattern(150000, 3), label + ": big text")
+    if compressed:
+        t.ok(bt.layout == 1 or bt.layout == 3, label + ": big text is compressed")
+    t.ok(erofs_read(e, bt, 12345, 30000) == pattern(150000, 3)[12345:42345], label + ": range read in the middle")
+    t.ok(erofs_read(e, bt, 149990, 100) == pattern(150000, 3)[149990:150000], label + ": range read at the end")
+    t.ok(erofs_read_all(e, erofs_inode(e, erofs_lookup(e, "big_noise"))) == noise(20000, 4), label + ": incompressible file")
+    ht: ErofsInode = erofs_inode(e, erofs_lookup(e, "huge_text"))
+    t.ok(erofs_read_all(e, ht) == pattern(400000, 11), label + ": huge text")
+    t.ok(erofs_read(e, ht, 77777, 150000) == pattern(400000, 11)[77777:227777], label + ": huge text range")
+    zi: ErofsInode = erofs_inode(e, erofs_lookup(e, "zeros"))
+    t.ok(erofs_read_all(e, zi) == [0] * 100000, label + ": zeros")
+    t.ok(erofs_read_all(e, erofs_inode(e, erofs_lookup(e, "system/build.prop"))) == pattern(3000, 5), label + ": nested file")
+    t.ok(erofs_readlink(e, erofs_inode(e, erofs_lookup(e, "system/bin"))) == "/system/xbin", label + ": symlink")
+    et: ErofsInode = erofs_inode(e, erofs_lookup(e, "system/etc"))
+    xs: list[ErofsXattr] = erofs_xattrs(e, et)
+    t.ok(len(xs) == 2 and xs[0].name == "security.selinux" and xs[0].value == text("u:object_r:system_file:s0") and xs[1].name == "user.note", label + ": xattrs")
+    nl: ErofsInode = erofs_inode(e, erofs_lookup(e, "system/etc/null"))
+    t.ok(nl.mode == 0x2000 | 384 and erofs_rdev(nl) == (1 << 20) | 3, label + ": char device")
+    t.ok(erofs_inode(e, erofs_lookup(e, "system/etc/fifo1")).mode == 0x1000 | 384, label + ": fifo")
+    kids: list[ErofsEntry] = erofs_list_dir(e, erofs_lookup(e, "many"))
+    t.ok(len(kids) == 400, label + ": many entries " + str(len(kids)))
+    sorted_ok: bool = True
+    j: int = 1
+    while j < len(kids):
+        if not (kids[j - 1].name < kids[j].name):
+            sorted_ok = False
+        j += 1
+    t.ok(sorted_ok, label + ": directory sorted")
+    t.ok(erofs_inode(e, erofs_lookup(e, "many")).size > 4096, label + ": directory spans blocks")
+    t.ok(erofs_read_all(e, erofs_inode(e, erofs_lookup(e, "many/file_with_a_fairly_long_name_399"))) == text("n399"), label + ": last entry")
+    root: ErofsInode = erofs_inode(e, e.root_nid)
+    t.ok(root.nlink == 2 + 2, label + ": root link count " + str(root.nlink))
+
+
+opt: MkOptions = MkOptions()
+opt.build_time = 1700000000
+opt.volume_name = "tigr"
+plain: list[int] = erofs_build(tree(), opt)
+t.ok(len(plain) % 4096 == 0, "plain image is block aligned")
+t.ok(plain[1024] == 0xE2 and plain[1025] == 0xE1 and plain[1026] == 0xF5 and plain[1027] == 0xE0, "magic bytes")
+check(plain, "plain", False)
+t.ok(erofs_open(plain).volume_name == "tigr", "volume name")
+
+# deterministic
+t.ok(erofs_build(tree(), opt) == plain, "build is deterministic")
+
+opt.compress = "lz4"
+packed: list[int] = erofs_build(tree(), opt)
+t.ok(len(packed) < len(plain) // 2, "compressed image is much smaller: " + str(len(packed)) + " vs " + str(len(plain)))
+check(packed, "lz4", True)
+t.ok(erofs_open(packed).feature_incompat == 1, "lz4 zero padding flag")
+
+opt.index = "compact"
+packed2: list[int] = erofs_build(tree(), opt)
+check(packed2, "lz4 compact", True)
+t.ok(erofs_inode(erofs_open(packed2), erofs_lookup(erofs_open(packed2), "big_text")).layout == 3, "compact layout used")
+t.ok(len(packed2) <= len(packed), "compact index is not bigger")
+opt.index = "full"
+
+# timestamps that differ from the build time force extended inodes
+root2: MkNode = mk_dir("")
+f2: MkNode = mk_file("a", text("x"))
+f2.mtime = 1234
+mk_add(root2, f2)
+o2: MkOptions = MkOptions()
+e2: ErofsImage = erofs_open(erofs_build(root2, o2))
+ia: ErofsInode = erofs_inode(e2, erofs_lookup(e2, "a"))
+t.ok(ia.extended and ia.mtime == 1234, "extended inode keeps mtime")
+
+# hard links share one inode
+root3: MkNode = mk_dir("")
+shared: MkNode = mk_file("one", text("same"))
+mk_add(root3, shared)
+l2: MkNode = mk_dir("d")
+mk_add(root3, l2)
+mk_add(l2, shared)
+e3: ErofsImage = erofs_open(erofs_build(root3, o2))
+t.ok(erofs_lookup(e3, "one") == erofs_lookup(e3, "d/one") and erofs_inode(e3, erofs_lookup(e3, "one")).nlink == 2 and e3.inos == 3, "hard link")
+
+# lz4 compressor against the decoder
+data: list[int] = pattern(5000, 9)
+blk: list[int] = lz4_block_compress(data)
+t.ok(lz4_block_decompress(blk, 0, len(blk), 5000) == data and len(blk) < 3000, "lz4 compressor round trip")
+tiny: list[int] = lz4_block_compress(text("abc"))
+t.ok(lz4_block_decompress(tiny, 0, len(tiny), 3) == text("abc"), "lz4 tiny input")
+
+# errors
+bad: bool = False
+try:
+    mk_add(root3, mk_file("one", []))
+except ValueError:
+    bad = True
+t.ok(bad, "duplicate name rejected")
+bad2: bool = False
+try:
+    mk_add(root3, mk_file("a/b", []))
+except ValueError:
+    bad2 = True
+t.ok(bad2, "slash in name rejected")
+bad3: bool = False
+try:
+    mk_xattr(root3, "weird.name", [1])
+    erofs_build(root3, o2)
+except ValueError:
+    bad3 = True
+t.ok(bad3, "unsupported xattr prefix rejected")
+
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

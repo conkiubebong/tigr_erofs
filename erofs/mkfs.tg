@@ -1,0 +1,929 @@
+"""Build an EROFS image from a tree in memory (the mkfs.erofs side).
+
+    root = mk_dir("")
+    mk_add(root, mk_file("hello.txt", [104, 105]))
+    sub = mk_dir("bin")
+    mk_add(root, sub)
+    opt = MkOptions()
+    image = erofs_build(root, opt)          # list[int]
+
+Output: block size 4096 (or `opt.blkbits`), inodes in one metadata area that
+starts right after the superblock (meta_blkaddr 0), compact inodes whenever the
+fields fit, extended otherwise, flat plain / flat inline data, sorted
+directories, inline extended attributes and, when `opt.compress == "lz4"`,
+LZ4 compressed files with the full lcluster index and zero padded pclusters of
+one block. The superblock checksum (crc32c) is written when `opt.checksum`.
+Written from the on-disk format description; see LICENSE-UPSTREAM.
+"""
+
+from erofs import ErofsXattr, crc32c_raw, utf8_encode
+from erofs import S_IFREG, S_IFDIR, S_IFLNK, S_IFCHR, S_IFBLK, S_IFIFO, S_IFSOCK, EROFS_MAGIC, SUPER_OFFSET
+
+_ids: list[int] = [0]
+
+
+class MkOptions:
+    blkbits: int
+    build_time: int
+    volume_name: str
+    uuid: list[int]
+    checksum: bool
+    compress: str
+    max_pcluster: int
+    index: str
+
+    def __init__(self) -> None:
+        self.index = "full"
+        self.blkbits = 12
+        self.build_time = 0
+        self.volume_name = ""
+        self.uuid = [0] * 16
+        self.checksum = True
+        self.compress = ""
+        self.max_pcluster = 16
+
+
+class MkNode:
+    """A file, directory, symlink or special file to put into the image.
+    `mtime` -1 means the build time. `mode` holds the permission bits only."""
+    uid_: int
+    name: str
+    kind: str
+    mode: int
+    uid: int
+    gid: int
+    mtime: int
+    data: list[int]
+    target: str
+    rdev: int
+    children: list[MkNode]
+    xattrs: list[ErofsXattr]
+    nid: int
+    refs: int
+    # layout work fields
+    ext: bool
+    layout: int
+    isize: int
+    xbytes: list[int]
+    meta_off: int
+    inline_len: int
+    first_blk: int
+    nblocks: int
+    dsize: int
+    dir_names: list[list[int]]
+    dir_kids: list[MkNode]
+    dir_ft: list[int]
+    cdata: list[int]
+    cext_start: list[int]
+    cext_kind: list[int]
+    cext_blk: list[int]
+    cblocks: int
+
+    def __init__(self) -> None:
+        _ids[0] += 1
+        self.uid_ = _ids[0]
+        self.name = ""
+        self.kind = "file"
+        self.mode = 420
+        self.uid = 0
+        self.gid = 0
+        self.mtime = -1
+        self.data = []
+        self.target = ""
+        self.rdev = 0
+        self.children = []
+        self.xattrs = []
+        self.nid = 0
+        self.refs = 0
+        self.ext = False
+        self.layout = 0
+        self.isize = 32
+        self.xbytes = []
+        self.meta_off = 0
+        self.inline_len = 0
+        self.first_blk = 0
+        self.nblocks = 0
+        self.dsize = 0
+        self.dir_names = []
+        self.dir_kids = []
+        self.dir_ft = []
+        self.cdata = []
+        self.cext_start = []
+        self.cext_kind = []
+        self.cext_blk = []
+        self.cblocks = 0
+
+
+def mk_dir(name: str, mode: int = 493, uid: int = 0, gid: int = 0) -> MkNode:
+    n: MkNode = MkNode()
+    n.name = name
+    n.kind = "dir"
+    n.mode = mode
+    n.uid = uid
+    n.gid = gid
+    return n
+
+
+def mk_file(name: str, data: list[int], mode: int = 420, uid: int = 0, gid: int = 0) -> MkNode:
+    n: MkNode = MkNode()
+    n.name = name
+    n.kind = "file"
+    n.data = data
+    n.mode = mode
+    n.uid = uid
+    n.gid = gid
+    return n
+
+
+def mk_symlink(name: str, target: str, uid: int = 0, gid: int = 0) -> MkNode:
+    n: MkNode = MkNode()
+    n.name = name
+    n.kind = "symlink"
+    n.target = target
+    n.mode = 511
+    n.uid = uid
+    n.gid = gid
+    return n
+
+
+def mk_special(name: str, kind: str, rdev: int = 0, mode: int = 384, uid: int = 0, gid: int = 0) -> MkNode:
+    """kind is chardev, blockdev, fifo or socket; rdev is (major << 20) | minor."""
+    if kind != "chardev" and kind != "blockdev" and kind != "fifo" and kind != "socket":
+        raise ValueError("erofs: unknown special file kind " + kind)
+    n: MkNode = MkNode()
+    n.name = name
+    n.kind = kind
+    n.rdev = rdev
+    n.mode = mode
+    n.uid = uid
+    n.gid = gid
+    return n
+
+
+def mk_xattr(node: MkNode, name: str, value: list[int]) -> None:
+    x: ErofsXattr = ErofsXattr()
+    x.name = name
+    x.value = value
+    node.xattrs.append(x)
+
+
+def mk_add(parent: MkNode, child: MkNode) -> None:
+    """Add `child` under directory `parent`. The same node added under two
+    parents becomes a hard link."""
+    if parent.kind != "dir":
+        raise ValueError("erofs: parent is not a directory")
+    nm: str = child.name
+    if nm == "" or nm == "." or nm == ".." or nm.find("/") >= 0 or nm.find(chr(0)) >= 0:
+        raise ValueError("erofs: bad file name '" + nm + "'")
+    if len(utf8_encode(nm)) > 255:
+        raise ValueError("erofs: file name is longer than 255 bytes")
+    for c in parent.children:
+        if c.name == nm:
+            raise ValueError("erofs: duplicate name '" + nm + "'")
+    parent.children.append(child)
+
+
+def mk_find(parent: MkNode, name: str) -> MkNode:
+    for c in parent.children:
+        if c.name == name:
+            return c
+    raise ValueError("erofs: no such child " + name)
+
+
+# ------------------------------------------------------------------ helpers
+
+def _put(b: list[int], p: int, v: int, n: int) -> None:
+    i: int = 0
+    while i < n:
+        b[p + i] = (v >> (8 * i)) & 255
+        i += 1
+
+
+def _putb(b: list[int], p: int, d: list[int]) -> None:
+    i: int = 0
+    n: int = len(d)
+    while i < n:
+        b[p + i] = d[i]
+        i += 1
+
+
+def _lt(a: list[int], b: list[int]) -> bool:
+    i: int = 0
+    while i < len(a) and i < len(b):
+        if a[i] != b[i]:
+            return a[i] < b[i]
+        i += 1
+    return len(a) < len(b)
+
+
+def _sort_idx(keys: list[list[int]]) -> list[int]:
+    """Indexes of `keys` ordered by byte-wise comparison (stable merge sort)."""
+    idx: list[int] = []
+    i: int = 0
+    while i < len(keys):
+        idx.append(i)
+        i += 1
+    width: int = 1
+    n: int = len(idx)
+    while width < n:
+        out: list[int] = []
+        lo: int = 0
+        while lo < n:
+            mid: int = lo + width
+            if mid > n:
+                mid = n
+            hi: int = lo + 2 * width
+            if hi > n:
+                hi = n
+            a: int = lo
+            b: int = mid
+            while a < mid and b < hi:
+                if _lt(keys[idx[b]], keys[idx[a]]):
+                    out.append(idx[b])
+                    b += 1
+                else:
+                    out.append(idx[a])
+                    a += 1
+            while a < mid:
+                out.append(idx[a])
+                a += 1
+            while b < hi:
+                out.append(idx[b])
+                b += 1
+            lo = hi
+        idx = out
+        width *= 2
+    return idx
+
+
+def _ft(kind: str) -> int:
+    if kind == "file":
+        return 1
+    if kind == "dir":
+        return 2
+    if kind == "chardev":
+        return 3
+    if kind == "blockdev":
+        return 4
+    if kind == "fifo":
+        return 5
+    if kind == "socket":
+        return 6
+    return 7
+
+
+def _type_bits(kind: str) -> int:
+    if kind == "file":
+        return S_IFREG
+    if kind == "dir":
+        return S_IFDIR
+    if kind == "chardev":
+        return S_IFCHR
+    if kind == "blockdev":
+        return S_IFBLK
+    if kind == "fifo":
+        return S_IFIFO
+    if kind == "socket":
+        return S_IFSOCK
+    return S_IFLNK
+
+
+def _xprefix(name: str) -> int:
+    if name == "system.posix_acl_access":
+        return 2
+    if name == "system.posix_acl_default":
+        return 3
+    if name[0:5] == "user.":
+        return 1
+    if name[0:8] == "trusted.":
+        return 4
+    if name[0:9] == "security.":
+        return 6
+    raise ValueError("erofs: unsupported extended attribute name " + name)
+
+
+def _xplen(idx: int) -> int:
+    if idx == 1:
+        return 5
+    if idx == 2:
+        return 23
+    if idx == 3:
+        return 24
+    if idx == 4:
+        return 8
+    return 9
+
+
+def _xattr_bytes(xs: list[ErofsXattr]) -> list[int]:
+    """The inline xattr area: 12 byte header plus the entries, 4 byte padded."""
+    if len(xs) == 0:
+        return []
+    out: list[int] = [0] * 12
+    for x in xs:
+        idx: int = _xprefix(x.name)
+        nm: list[int] = utf8_encode(x.name[_xplen(idx):len(x.name)])
+        if len(nm) > 255 or len(x.value) > 65535:
+            raise ValueError("erofs: extended attribute is too long")
+        out.append(len(nm))
+        out.append(idx)
+        out.append(len(x.value) & 255)
+        out.append(len(x.value) >> 8)
+        for c in nm:
+            out.append(c)
+        for v in x.value:
+            out.append(v)
+        while len(out) % 4 != 0:
+            out.append(0)
+    return out
+
+
+def _ext(n: int) -> int:
+    if n < 15:
+        return 0
+    return (n - 15) // 255 + 1
+
+
+def _enc_rdev(rdev: int) -> int:
+    major: int = rdev >> 20
+    minor: int = rdev & 0xFFFFF
+    return (minor & 0xFF) | (major << 8) | ((minor & 0xFFF00) << 12)
+
+
+# --------------------------------------------------------------------- lz4
+
+def _lz4_final_literals(out: list[int], src: list[int], a: int, b: int) -> None:
+    n: int = b - a
+    if n < 15:
+        out.append(n << 4)
+    else:
+        out.append(0xF0)
+        r: int = n - 15
+        while r >= 255:
+            out.append(255)
+            r -= 255
+        out.append(r)
+    i: int = a
+    while i < b:
+        out.append(src[i])
+        i += 1
+
+
+def lz4_block_compress_fit(src: list[int], start: int, wend: int, limit: int, res: list[int]) -> list[int]:
+    """Compress a prefix of `src[start:wend]` into at most `limit` bytes of one
+    LZ4 block (greedy matches). Returns the block; `res[0]` receives the number
+    of input bytes the block covers. The last 5 bytes covered are literals, as
+    the LZ4 format requires."""
+    n: int = wend - start
+    table: list[int] = [-1] * 4096
+    s_lit: list[int] = []
+    s_litlen: list[int] = []
+    s_mlen: list[int] = []
+    s_dist: list[int] = []
+    s_cum: list[int] = []
+    cum: int = 0
+    anchor: int = 0
+    i: int = 0
+    mflimit: int = n - 12
+    while i <= mflimit and n >= 13:
+        p: int = start + i
+        seq: int = src[p] | (src[p + 1] << 8) | (src[p + 2] << 16) | (src[p + 3] << 24)
+        h: int = ((seq * 1597334677) >> 19) & 4095
+        cand: int = table[h]
+        table[h] = i
+        if cand >= 0 and i - cand <= 65535:
+            q: int = start + cand
+            if src[q] == src[p] and src[q + 1] == src[p + 1] and src[q + 2] == src[p + 2] and src[q + 3] == src[p + 3]:
+                ml: int = 4
+                maxl: int = n - 5 - i
+                while ml < maxl and src[q + ml] == src[p + ml]:
+                    ml += 1
+                litlen: int = i - anchor
+                cum += 1 + _ext(litlen) + litlen + 2 + _ext(ml - 4)
+                s_lit.append(anchor)
+                s_litlen.append(litlen)
+                s_mlen.append(ml)
+                s_dist.append(i - cand)
+                s_cum.append(cum)
+                i += ml
+                anchor = i
+                continue
+        i += 1
+    # largest prefix of sequences that still leaves room for 5 literals + token
+    j: int = len(s_cum)
+    while j > 0 and s_cum[j - 1] + 6 > limit:
+        j -= 1
+    base: int = 0
+    e: int = 0
+    if j > 0:
+        base = s_cum[j - 1]
+        e = s_lit[j - 1] + s_litlen[j - 1] + s_mlen[j - 1]
+    ell: int = limit - base - 1
+    while ell > 0 and 1 + _ext(ell) + ell > limit - base:
+        ell -= 1
+    if ell > n - e:
+        ell = n - e
+    out: list[int] = []
+    k: int = 0
+    while k < j:
+        lit: int = s_litlen[k]
+        ml2: int = s_mlen[k] - 4
+        tok: int = 0
+        if lit >= 15:
+            tok = 0xF0
+        else:
+            tok = lit << 4
+        if ml2 >= 15:
+            tok = tok | 15
+        else:
+            tok = tok | ml2
+        out.append(tok)
+        if lit >= 15:
+            r: int = lit - 15
+            while r >= 255:
+                out.append(255)
+                r -= 255
+            out.append(r)
+        a: int = start + s_lit[k]
+        t: int = 0
+        while t < lit:
+            out.append(src[a + t])
+            t += 1
+        out.append(s_dist[k] & 255)
+        out.append(s_dist[k] >> 8)
+        if ml2 >= 15:
+            r2: int = ml2 - 15
+            while r2 >= 255:
+                out.append(255)
+                r2 -= 255
+            out.append(r2)
+        k += 1
+    _lz4_final_literals(out, src, start + e, start + e + ell)
+    res[0] = e + ell
+    return out
+
+
+def lz4_block_compress(src: list[int]) -> list[int]:
+    """A complete LZ4 block of `src` (greedy matches, valid block end rules)."""
+    big: list[int] = [0]
+    return lz4_block_compress_fit(src, 0, len(src), len(src) + len(src) // 255 + 64, big)
+
+
+# ------------------------------------------------------------ compression
+
+def _compress_file(n: MkNode, blksz: int, maxp: int) -> None:
+    """Split a file into extents and compress them; leaves the result in
+    n.cdata / n.cext_*; n.cblocks = 0 when compression does not pay."""
+    size: int = len(n.data)
+    n.cdata = []
+    n.cext_start = []
+    n.cext_kind = []
+    n.cext_blk = []
+    n.cblocks = 0
+    pos: int = 0
+    blk: int = 0
+    res: list[int] = [0]
+    window: int = maxp * blksz
+    while pos < size:
+        wend: int = pos + window
+        if wend > size:
+            wend = size
+        covered: int = 0
+        comp: list[int] = []
+        if wend - pos > blksz:
+            comp = lz4_block_compress_fit(n.data, pos, wend, blksz, res)
+            covered = res[0]
+        n.cext_start.append(pos)
+        n.cext_blk.append(blk)
+        if covered > blksz:
+            n.cext_kind.append(1)
+            z: int = blksz - len(comp)
+            pad: int = 0
+            while pad < z:
+                n.cdata.append(0)
+                pad += 1
+            for c in comp:
+                n.cdata.append(c)
+            pos += covered
+        else:
+            n.cext_kind.append(0)
+            take: int = blksz
+            if pos + take > size:
+                take = size - pos
+            q: int = 0
+            while q < take:
+                n.cdata.append(n.data[pos + q])
+                q += 1
+            while q < blksz:
+                n.cdata.append(0)
+                q += 1
+            pos += take
+        blk += 1
+    n.cblocks = blk
+
+
+# ------------------------------------------------------------------ build
+
+def _plan_dir(n: MkNode, blksz: int) -> None:
+    names: list[list[int]] = [[46], [46, 46]]
+    kids: list[MkNode] = [n, n]
+    for c in n.children:
+        names.append(utf8_encode(c.name))
+        kids.append(c)
+    order: list[int] = _sort_idx(names)
+    n.dir_names = []
+    n.dir_kids = []
+    n.dir_ft = []
+    for o in order:
+        n.dir_names.append(names[o])
+        n.dir_kids.append(kids[o])
+        if o < 2:
+            n.dir_ft.append(2)
+        else:
+            n.dir_ft.append(_ft(kids[o].kind))
+    cnt: int = 0
+    nbytes: int = 0
+    blocks: int = 0
+    last: int = 0
+    for nm in n.dir_names:
+        if 12 * (cnt + 1) + nbytes + len(nm) > blksz:
+            blocks += 1
+            cnt = 0
+            nbytes = 0
+        cnt += 1
+        nbytes += len(nm)
+        last = 12 * cnt + nbytes
+    n.dsize = blocks * blksz + last
+
+
+def _dir_bytes(n: MkNode, blksz: int) -> list[int]:
+    out: list[int] = [0] * n.dsize
+    base: int = 0
+    i: int = 0
+    total: int = len(n.dir_names)
+    while i < total:
+        # take the entries of one block
+        cnt: int = 0
+        nbytes: int = 0
+        j: int = i
+        while j < total and 12 * (cnt + 1) + nbytes + len(n.dir_names[j]) <= blksz:
+            cnt += 1
+            nbytes += len(n.dir_names[j])
+            j += 1
+        noff: int = 12 * cnt
+        k: int = 0
+        while k < cnt:
+            nm: list[int] = n.dir_names[i + k]
+            p: int = base + 12 * k
+            _put(out, p, n.dir_kids[i + k].nid, 8)
+            _put(out, p + 8, noff, 2)
+            out[p + 10] = n.dir_ft[i + k]
+            _putb(out, base + noff, nm)
+            noff += len(nm)
+            k += 1
+        base += blksz
+        i = j
+    return out
+
+
+def _compact_init(ebase: int) -> int:
+    return ((32 - ebase % 32) // 4) & 7
+
+
+def _compact_c2(init4: int, total: int) -> int:
+    if init4 < total:
+        return ((total - init4) // 16) * 16
+    return 0
+
+
+def _compact_bytes(ebase: int, total: int) -> int:
+    init4: int = _compact_init(ebase)
+    if total <= init4:
+        return ((total + 1) // 2) * 8
+    c2: int = _compact_c2(init4, total)
+    rest: int = total - init4 - c2
+    return init4 * 4 + c2 * 2 + ((rest + 1) // 2) * 8
+
+
+def _write_pack(img: list[int], pp: int, vcnt: int, encbits: int, a: int, total: int, et: list[int], elo: list[int], ed1: list[int], epb: list[int], prev_pb: int) -> int:
+    """One pack of `vcnt` entries starting at lcluster `a`. Returns the block
+    address of the last head seen (for packs without a head)."""
+    psz: int = vcnt * encbits // 8 + 4
+    first_pb: int = -1
+    i: int = 0
+    while i < vcnt:
+        lcn: int = a + i
+        if lcn < total:
+            lo: int = elo[lcn]
+            if et[lcn] == 2:
+                if i == vcnt - 1:
+                    lo = ed1[lcn]
+            elif first_pb < 0:
+                first_pb = epb[lcn]
+            v: int = (et[lcn] << 12) | lo
+            bp: int = encbits * i
+            sh: int = bp & 7
+            by: int = pp + (bp >> 3)
+            w: int = v << sh
+            k: int = 0
+            while k < 4:
+                img[by + k] = img[by + k] | ((w >> (8 * k)) & 255)
+                k += 1
+        i += 1
+    base: int = prev_pb
+    if first_pb >= 0:
+        base = first_pb - 1
+    _put(img, pp + psz - 4, base, 4)
+    return base + 1
+
+
+def _write_compact(img: list[int], ebase: int, total: int, et: list[int], elo: list[int], ed1: list[int], epb: list[int]) -> None:
+    init4: int = _compact_init(ebase)
+    c2: int = 0
+    a: int = 0
+    pos: int = ebase
+    prev: int = 0
+    if total <= init4:
+        while a < total:
+            prev = _write_pack(img, pos, 2, 16, a, total, et, elo, ed1, epb, prev)
+            a += 2
+            pos += 8
+        return
+    while a < init4:
+        prev = _write_pack(img, pos, 2, 16, a, total, et, elo, ed1, epb, prev)
+        a += 2
+        pos += 8
+    c2 = _compact_c2(init4, total)
+    end2: int = init4 + c2
+    while a < end2:
+        prev = _write_pack(img, pos, 16, 14, a, total, et, elo, ed1, epb, prev)
+        a += 16
+        pos += 32
+    while a < total:
+        prev = _write_pack(img, pos, 2, 16, a, total, et, elo, ed1, epb, prev)
+        a += 2
+        pos += 8
+
+def erofs_build(root: MkNode, opt: MkOptions) -> list[int]:
+    """Build an image from the tree under `root` (a directory) and return its
+    bytes. Raises ValueError for unsupported input."""
+    if root.kind != "dir":
+        raise ValueError("erofs: the root must be a directory")
+    if opt.blkbits < 9 or opt.blkbits > 16:
+        raise ValueError("erofs: unsupported block size bits")
+    if opt.compress != "" and opt.compress != "lz4":
+        raise ValueError("erofs: unknown compression " + opt.compress)
+    if opt.compress == "lz4" and opt.blkbits != 12:
+        raise ValueError("erofs: lz4 compression needs 4096 byte blocks")
+    blksz: int = 1 << opt.blkbits
+    # 1. collect the inodes (preorder, children by name)
+    order: list[MkNode] = []
+    seen: dict[int, bool] = {}
+    stack: list[MkNode] = [root]
+    root.refs = 0
+    while len(stack) > 0:
+        cur: MkNode = stack[len(stack) - 1]
+        stack = stack[0:len(stack) - 1]
+        if cur.uid_ in seen:
+            continue
+        seen[cur.uid_] = True
+        cur.refs = 0
+        order.append(cur)
+        if cur.kind == "dir":
+            keys: list[list[int]] = []
+            for c in cur.children:
+                keys.append(utf8_encode(c.name))
+            idx: list[int] = _sort_idx(keys)
+            r: int = len(idx) - 1
+            while r >= 0:
+                stack.append(cur.children[idx[r]])
+                r -= 1
+    # reference counts
+    for nd in order:
+        if nd.kind == "dir":
+            nd.refs += 2
+            for c2 in nd.children:
+                if c2.kind == "dir":
+                    nd.refs += 1
+                else:
+                    c2.refs += 1
+    # 2. sizes, layout kind, metadata positions
+    pos: int = 1152
+    for nd2 in order:
+        t: int = _type_bits(nd2.kind)
+        nd2.mode = nd2.mode & 0xFFF
+        size: int = 0
+        if nd2.kind == "file":
+            size = len(nd2.data)
+        elif nd2.kind == "symlink":
+            nd2.data = utf8_encode(nd2.target)
+            size = len(nd2.data)
+        elif nd2.kind == "dir":
+            _plan_dir(nd2, blksz)
+            size = nd2.dsize
+        nd2.xbytes = _xattr_bytes(nd2.xattrs)
+        mt: int = nd2.mtime
+        if mt < 0:
+            mt = opt.build_time
+            nd2.mtime = mt
+        nd2.ext = False
+        if mt != opt.build_time or nd2.uid > 65535 or nd2.gid > 65535 or nd2.refs > 65535 or size > 0xFFFFFFFF:
+            nd2.ext = True
+        nd2.isize = 32
+        if nd2.ext:
+            nd2.isize = 64
+        nd2.nblocks = 0
+        nd2.inline_len = 0
+        nd2.cblocks = 0
+        use_z: bool = False
+        if opt.compress == "lz4" and nd2.kind == "file" and size >= 2 * blksz:
+            _compress_file(nd2, blksz, opt.max_pcluster)
+            if nd2.cblocks > 0 and nd2.cblocks < (size + blksz - 1) // blksz:
+                use_z = True
+            else:
+                nd2.cblocks = 0
+                nd2.cdata = []
+        pos = (pos + 31) // 32 * 32
+        xs: int = len(nd2.xbytes)
+        if use_z:
+            nd2.layout = 1
+            ntot: int = (size + blksz - 1) // blksz
+            hoff: int = (pos + nd2.isize + xs + 7) // 8 * 8
+            nd2.meta_off = pos
+            if opt.index == "compact":
+                nd2.layout = 3
+                pos = hoff + 8 + _compact_bytes(hoff + 8, ntot)
+            else:
+                pos = hoff + 16 + ntot * 8
+            nd2.nblocks = nd2.cblocks
+        else:
+            full: int = size // blksz
+            tail: int = size - full * blksz
+            nd2.layout = 0
+            nd2.nblocks = full
+            if tail > 0:
+                need: int = nd2.isize + xs + tail
+                if pos % blksz + need <= blksz:
+                    nd2.layout = 2
+                    nd2.inline_len = tail
+                elif need <= blksz:
+                    pos = (pos + blksz - 1) // blksz * blksz
+                    nd2.layout = 2
+                    nd2.inline_len = tail
+                else:
+                    nd2.nblocks = full + 1
+            nd2.meta_off = pos
+            pos = pos + nd2.isize + xs + nd2.inline_len
+        nd2.mode = nd2.mode | t
+    meta_end: int = (pos + 31) // 32 * 32
+    data_blk: int = (meta_end + blksz - 1) // blksz
+    nxt: int = data_blk
+    for nd3 in order:
+        nd3.nid = nd3.meta_off // 32
+        nd3.first_blk = nxt
+        nxt += nd3.nblocks
+    if root.nid > 65535:
+        raise ValueError("erofs: root inode number does not fit the superblock")
+    total_blocks: int = nxt
+    img: list[int] = [0] * (total_blocks * blksz)
+    # 3. emit inodes and data
+    for nd4 in order:
+        size2: int = 0
+        body: list[int] = []
+        if nd4.kind == "dir":
+            body = _dir_bytes(nd4, blksz)
+            size2 = len(body)
+        elif nd4.kind == "file" or nd4.kind == "symlink":
+            body = nd4.data
+            size2 = len(body)
+        o: int = nd4.meta_off
+        icount: int = 0
+        if len(nd4.xbytes) > 0:
+            icount = 1 + (len(nd4.xbytes) - 12) // 4
+        fmt: int = nd4.layout << 1
+        iu: int = nd4.first_blk
+        if nd4.nblocks == 0 and nd4.layout != 1:
+            iu = 0
+        if nd4.layout == 1:
+            iu = nd4.cblocks
+        if nd4.kind == "chardev" or nd4.kind == "blockdev":
+            iu = _enc_rdev(nd4.rdev)
+        elif nd4.kind == "fifo" or nd4.kind == "socket":
+            iu = 0
+        if nd4.ext:
+            _put(img, o, fmt | 1, 2)
+            _put(img, o + 2, icount, 2)
+            _put(img, o + 4, nd4.mode, 2)
+            _put(img, o + 8, size2, 8)
+            _put(img, o + 16, iu, 4)
+            _put(img, o + 20, nd4.nid, 4)
+            _put(img, o + 24, nd4.uid, 4)
+            _put(img, o + 28, nd4.gid, 4)
+            _put(img, o + 32, nd4.mtime, 8)
+            _put(img, o + 44, nd4.refs, 4)
+        else:
+            _put(img, o, fmt, 2)
+            _put(img, o + 2, icount, 2)
+            _put(img, o + 4, nd4.mode, 2)
+            _put(img, o + 6, nd4.refs, 2)
+            _put(img, o + 8, size2, 4)
+            _put(img, o + 16, iu, 4)
+            _put(img, o + 20, nd4.nid, 4)
+            _put(img, o + 24, nd4.uid, 2)
+            _put(img, o + 26, nd4.gid, 2)
+        doff: int = o + nd4.isize
+        _putb(img, doff, nd4.xbytes)
+        doff += len(nd4.xbytes)
+        if nd4.layout == 1 or nd4.layout == 3:
+            hoff2: int = (doff + 7) // 8 * 8
+            # map header: lz4, cluster bits = block bits; advise bit 0 = 2 byte compact indexes
+            img[hoff2 + 6] = 0
+            img[hoff2 + 7] = 0
+            ntot2: int = (size2 + blksz - 1) // blksz
+            et: list[int] = [0] * ntot2
+            elo: list[int] = [0] * ntot2
+            ed1: list[int] = [0] * ntot2
+            epb: list[int] = [0] * ntot2
+            lcn: int = 0
+            cur_head: int = 0
+            nexti: int = 0
+            while lcn < ntot2:
+                lo_s: int = lcn * blksz
+                hi_s: int = lo_s + blksz
+                if nexti < len(nd4.cext_start) and nd4.cext_start[nexti] < hi_s:
+                    et[lcn] = nd4.cext_kind[nexti]
+                    elo[lcn] = nd4.cext_start[nexti] - lo_s
+                    epb[lcn] = nd4.first_blk + nd4.cext_blk[nexti]
+                    cur_head = lcn
+                    nexti += 1
+                else:
+                    nh: int = ntot2
+                    if nexti < len(nd4.cext_start):
+                        nh = nd4.cext_start[nexti] // blksz
+                    d1: int = nh - lcn
+                    if d1 > 2047:
+                        d1 = 2047
+                    et[lcn] = 2
+                    elo[lcn] = lcn - cur_head
+                    ed1[lcn] = d1
+                    if elo[lcn] > 2047:
+                        raise ValueError("erofs: compressed extent spans too many clusters")
+                lcn += 1
+            if nd4.layout == 1:
+                lcn = 0
+                while lcn < ntot2:
+                    ip: int = hoff2 + 16 + lcn * 8
+                    _put(img, ip, et[lcn], 2)
+                    if et[lcn] == 2:
+                        _put(img, ip + 4, elo[lcn], 2)
+                        _put(img, ip + 6, ed1[lcn], 2)
+                    else:
+                        _put(img, ip + 2, elo[lcn], 2)
+                        _put(img, ip + 4, epb[lcn], 4)
+                    lcn += 1
+            else:
+                _put(img, hoff2 + 4, 1, 2)
+                _write_compact(img, hoff2 + 8, ntot2, et, elo, ed1, epb)
+            _putb(img, nd4.first_blk * blksz, nd4.cdata)
+        else:
+            full2: int = size2 // blksz
+            bs: int = nd4.first_blk * blksz
+            if nd4.layout == 2:
+                if full2 > 0:
+                    j2: int = 0
+                    while j2 < full2 * blksz:
+                        img[bs + j2] = body[j2]
+                        j2 += 1
+                j3: int = 0
+                while j3 < nd4.inline_len:
+                    img[doff + j3] = body[full2 * blksz + j3]
+                    j3 += 1
+            else:
+                j4: int = 0
+                while j4 < size2:
+                    img[bs + j4] = body[j4]
+                    j4 += 1
+    # 4. superblock
+    sb: int = SUPER_OFFSET
+    _put(img, sb, EROFS_MAGIC, 4)
+    comp: int = 2
+    if opt.checksum:
+        comp = comp | 1
+    _put(img, sb + 8, comp, 4)
+    img[sb + 12] = opt.blkbits
+    _put(img, sb + 14, root.nid, 2)
+    _put(img, sb + 16, len(order), 8)
+    _put(img, sb + 24, opt.build_time, 8)
+    _put(img, sb + 36, total_blocks, 4)
+    _putb(img, sb + 48, opt.uuid)
+    vn: list[int] = utf8_encode(opt.volume_name)
+    if len(vn) > 16:
+        raise ValueError("erofs: volume name is longer than 16 bytes")
+    _putb(img, sb + 64, vn)
+    inc: int = 0
+    if opt.compress == "lz4":
+        inc = 1
+    _put(img, sb + 80, inc, 4)
+    if opt.checksum:
+        blk0: list[int] = img[sb:blksz]
+        _put(img, sb + 4, crc32c_raw(0xFFFFFFFF, blk0, 0, len(blk0)), 4)
+    return img

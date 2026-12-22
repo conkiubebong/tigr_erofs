@@ -1,10 +1,20 @@
 {
   "name": "tigr_erofs",
   "description": "EROFS (Android read-only filesystem) image reader, extractor and writer in pure Tigr.",
-  "summary": "",
-  "domain": "",
-  "use_when": "",
-  "keywords": [],
+  "summary": "Read, list and extract EROFS images (system, vendor, product), including LZ4 compressed files, straight from file ranges, and build uncompressed or LZ4 compressed images from a folder or tree.",
+  "domain": "android-device",
+  "use_when": "Unpack or inspect an Android EROFS partition image (after unsparse) and repack an edited folder into an EROFS image, without mkfs.erofs or extract.erofs.",
+  "keywords": [
+    "erofs",
+    "filesystem",
+    "android",
+    "system.img",
+    "vendor",
+    "lz4",
+    "extract",
+    "mkfs",
+    "rom"
+  ],
   "latest": "",
   "versions": {},
   "imports": [

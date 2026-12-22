@@ -1,0 +1,169 @@
+import tigrfs_windows as fs
+from erofs import ErofsImage, ErofsNode, erofs_walk, erofs_open, erofs_lookup, erofs_inode, erofs_read_all
+from erofs.mkfs import MkNode, MkOptions, mk_dir, mk_file, mk_symlink, mk_special, mk_add, mk_xattr, erofs_build
+from erofs.files import FileReader, erofs_open_file, erofs_file_extract, erofs_file_pack
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def text(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+
+def pattern(n: int, seed: int) -> list[int]:
+    out: list[int] = []
+    words: list[str] = ["android", "system", "vendor", "erofs ", "lib64/", "framework", "\n", "selinux", "0123456789"]
+    s: int = seed
+    while len(out) < n:
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        w: str = words[(s >> 8) % len(words)]
+        for ch in w:
+            out.append(ord(ch))
+    return out[0:n]
+
+
+base: str = "work\\test_files_tmp"
+if fs.exists(base):
+    fs.remove_all(base)
+fs.create_dir_all(base)
+
+root: MkNode = mk_dir("")
+mk_add(root, mk_file("init.rc", text("on boot\n")))
+bin_dir: MkNode = mk_dir("bin", 493, 0, 2000)
+mk_add(root, bin_dir)
+mk_add(bin_dir, mk_file("tool", pattern(70000, 1), 493))
+mk_add(bin_dir, mk_symlink("sh", "tool"))
+mk_xattr(bin_dir, "security.selinux", text("u:object_r:system_file:s0"))
+mk_add(root, mk_special("null", "chardev", (1 << 20) | 3))
+mk_add(root, mk_file("bad:name.txt", text("windows cannot hold this")))
+mk_add(root, mk_file("big.bin", pattern(5000000, 2)))
+mk_add(root, mk_dir("empty_dir"))
+opt: MkOptions = MkOptions()
+opt.build_time = 1700000000
+opt.volume_name = "files"
+opt.compress = "lz4"
+raw: list[int] = erofs_build(root, opt)
+src: str = fs.path_join(base, "image.img")
+fs.write_file(src, raw)
+
+# reading by ranges from the file gives the same as memory
+mimg: ErofsImage = erofs_open(raw)
+fil: ErofsImage = erofs_open_file(src)
+t.ok(fil.blocks == mimg.blocks and fil.volume_name == "files" and fil.root_nid == mimg.root_nid, "file reader superblock")
+t.ok(erofs_read_all(fil, erofs_inode(fil, erofs_lookup(fil, "bin/tool"))) == pattern(70000, 1), "file reader compressed file")
+t.ok(len(erofs_walk(fil)) == len(erofs_walk(mimg)), "file reader walk")
+
+# extract
+out: str = fs.path_join(base, "out")
+n: int = erofs_file_extract(src, out)
+t.ok(n == 9, "node count " + str(n))
+t.ok(fs.read_file(fs.path_join(out, "rootfs\\init.rc")) == text("on boot\n"), "extracted file")
+t.ok(fs.read_file(fs.path_join(out, "rootfs\\bin\\tool")) == pattern(70000, 1), "extracted nested compressed file")
+t.ok(fs.file_size(fs.path_join(out, "rootfs\\big.bin")) == 5000000 and fs.read_file(fs.path_join(out, "rootfs\\big.bin")) == pattern(5000000, 2), "extracted file bigger than one chunk")
+t.ok(fs.is_dir(fs.path_join(out, "rootfs\\empty_dir")), "empty directory")
+t.ok(not fs.exists(fs.path_join(out, "rootfs\\bin\\sh")) and not fs.exists(fs.path_join(out, "rootfs\\null")), "symlink and device only in the manifest")
+t.ok(not fs.exists(fs.path_join(out, "rootfs\\bad:name.txt")), "unsafe name not created")
+man: str = fs.read_text(fs.path_join(out, "erofs.txt"))
+t.ok(man.find("#skipped\tfile\t420\t0\t0\t1700000000\t0\tbad:name.txt") >= 0, "unsafe name noted")
+t.ok(man.find("n\tsymlink\t511\t0\t0\t1700000000\t0\tbin/sh\ttool") >= 0, "symlink in manifest")
+t.ok(man.find("x\tbin\tsecurity.selinux\t") >= 0, "xattr in manifest")
+
+# pack again and read back
+back: str = fs.path_join(base, "back.img")
+t.ok(erofs_file_pack(out, back, "lz4") == 8, "pack count")
+b: ErofsImage = erofs_open_file(back)
+t.ok(erofs_read_all(b, erofs_inode(b, erofs_lookup(b, "bin/tool"))) == pattern(70000, 1), "repacked file")
+bi: ErofsImage = b
+bn: list[ErofsNode] = erofs_walk(bi)
+names: str = ""
+for x in bn:
+    names += x.path + ","
+t.ok(names == ",big.bin,bin,bin/sh,bin/tool,empty_dir,init.rc,null,", "repacked tree: " + names)
+sh: ErofsNode = bn[0]
+for y in bn:
+    if y.path == "bin/sh":
+        sh = y
+t.ok(sh.target == "tool", "repacked symlink")
+bin_ino: int = erofs_lookup(b, "bin")
+t.ok(erofs_inode(b, bin_ino).gid == 2000, "repacked owner")
+
+# a file added to the folder is included
+fs.write_file(fs.path_join(out, "rootfs\\added.txt"), text("new"))
+fs.create_dir_all(fs.path_join(out, "rootfs\\newdir"))
+fs.write_file(fs.path_join(out, "rootfs\\newdir\\inner"), text("deep"))
+erofs_file_pack(out, back, "")
+c: ErofsImage = erofs_open_file(back)
+t.ok(erofs_read_all(c, erofs_inode(c, erofs_lookup(c, "added.txt"))) == text("new") and erofs_read_all(c, erofs_inode(c, erofs_lookup(c, "newdir/inner"))) == text("deep"), "added files packed")
+
+# missing listed file
+fs.remove_file(fs.path_join(out, "rootfs\\init.rc"))
+miss: bool = False
+try:
+    erofs_file_pack(out, back, "")
+except ValueError:
+    miss = True
+t.ok(miss, "missing listed file rejected")
+nom: bool = False
+try:
+    erofs_file_pack(fs.path_join(base, "nothing"), back, "")
+except ValueError:
+    nom = True
+t.ok(nom, "folder without manifest rejected")
+
+# damaged images
+fs.write_file(fs.path_join(base, "junk.img"), [7] * 5000)
+junk: bool = False
+try:
+    erofs_open_file(fs.path_join(base, "junk.img"))
+except ValueError:
+    junk = True
+t.ok(junk, "junk file rejected")
+cut: list[int] = raw[0:6000]
+fs.write_file(fs.path_join(base, "cut.img"), cut)
+cutok: bool = False
+try:
+    ci: ErofsImage = erofs_open_file(fs.path_join(base, "cut.img"))
+    erofs_read_all(ci, erofs_inode(ci, erofs_lookup(ci, "bin/tool")))
+except ValueError:
+    cutok = True
+t.ok(cutok, "truncated image reports an error instead of crashing")
+
+# real images listed in work\real_erofs.txt (one path per line)
+real: str = ""
+if fs.is_file("work\\real_erofs.txt"):
+    real = fs.read_text("work\\real_erofs.txt")
+for line in real.split("\n"):
+    p: str = line
+    if len(p) > 0 and p[len(p) - 1] == "\r":
+        p = p[0:len(p) - 1]
+    if len(p) > 0 and fs.is_file(p):
+        ri: ErofsImage = erofs_open_file(p)
+        rn: list[ErofsNode] = erofs_walk(ri)
+        t.ok(len(rn) == ri.inos, "real image walk: " + p + " (" + str(len(rn)) + " nodes)")
+        if ri.feature_compat % 2 == 1:
+            t.ok(ri.checksum_ok, "real image checksum: " + p)
+
+fs.remove_all(base)
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

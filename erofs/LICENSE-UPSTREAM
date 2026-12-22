@@ -1,0 +1,14 @@
+Format definition: the EROFS (Enhanced Read-Only File System) on-disk format, as described in the Linux kernel
+Documentation/filesystems/erofs.rst and the layout of `struct erofs_super_block`, `erofs_inode_compact`,
+`erofs_inode_extended`, `erofs_dirent`, `erofs_xattr_entry` and the `z_erofs_*` index records in fs/erofs/erofs_fs.h.
+That header is dual licensed "GPL-2.0-only OR Apache-2.0" (the copy reviewed carries the SPDX line
+`GPL-2.0-only OR Apache-2.0`); erofs-utils (Apache-2.0 / GPL-2.0+ dual) is the userspace reference.
+
+Only the data layout (field offsets, flag values, algorithm rules) was taken from the specification. This module
+contains no code from the kernel or from erofs-utils: the reader, the writer, the LZ4 block decoder and encoder and
+the CRC-32C routine are written from scratch in Tigr.
+
+LZ4 block format: https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md (BSD-2-Clause documentation; the
+format only, no code).
+CRC-32C (Castagnoli, reflected polynomial 0x82F63B78): RFC 3720 appendix B.4; the check value of "123456789" is
+0xE3069283 and is part of the test suite.

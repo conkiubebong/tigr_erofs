@@ -1,0 +1,229 @@
+from erofs import ErofsImage, ErofsInode, ErofsEntry, ErofsXattr, ErofsNode
+from erofs import erofs_open, erofs_inode, erofs_list_dir, erofs_lookup, erofs_read_all, erofs_read, erofs_readlink, erofs_xattrs, erofs_walk, erofs_kind
+from erofs import crc32c_raw, lz4_block_decompress, utf8_decode, utf8_encode
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def text(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+
+def put(b: list[int], p: int, v: int, n: int) -> None:
+    i: int = 0
+    while i < n:
+        b[p + i] = (v >> (8 * i)) & 255
+        i += 1
+
+
+def putb(b: list[int], p: int, d: list[int]) -> None:
+    i: int = 0
+    while i < len(d):
+        b[p + i] = d[i]
+        i += 1
+
+
+def compact(b: list[int], at: int, mode: int, layout: int, xcount: int, size: int, iu: int, uid: int, gid: int, nlink: int) -> None:
+    put(b, at, (layout << 1), 2)
+    put(b, at + 2, xcount, 2)
+    put(b, at + 4, mode, 2)
+    put(b, at + 6, nlink, 2)
+    put(b, at + 8, size, 4)
+    put(b, at + 16, iu, 4)
+    put(b, at + 24, uid, 2)
+    put(b, at + 26, gid, 2)
+
+
+# ---- hand made image, 3 blocks of 4096 -----------------------------------
+img: list[int] = [0] * 12288
+sb: int = 1024
+put(img, sb, 0xE0F5E1E2, 4)
+put(img, sb + 8, 0x2, 4)                # feature_compat: mtime
+img[sb + 12] = 12
+put(img, sb + 14, 36, 2)                # root nid
+put(img, sb + 16, 5, 8)
+put(img, sb + 24, 1700000000, 8)
+put(img, sb + 36, 3, 4)                 # blocks
+putb(img, sb + 64, text("handmade"))
+
+# root directory (compact, flat inline) at 1152 = nid 36
+compact(img, 1152, 0x41ED, 2, 0, 73, 0, 0, 0, 3)
+d0: int = 1184
+names: list[str] = [".", "..", "a.txt", "big", "ln"]
+nids: list[int] = [36, 36, 40, 45, 43]
+types: list[int] = [2, 2, 1, 1, 7]
+off: int = 60
+i: int = 0
+while i < 5:
+    put(img, d0 + i * 12, nids[i], 8)
+    put(img, d0 + i * 12 + 8, off, 2)
+    img[d0 + i * 12 + 10] = types[i]
+    putb(img, d0 + off, text(names[i]))
+    off += len(names[i])
+    i += 1
+# a.txt at 1280 = nid 40: xattr security.selinux, inline data "hello"
+compact(img, 1280, 0x81A4, 2, 8, 5, 0, 1000, 2000, 1)
+x0: int = 1312
+img[x0 + 4] = 0                         # no shared xattrs
+img[x0 + 12] = 7
+img[x0 + 13] = 6
+put(img, x0 + 14, 15, 2)
+putb(img, x0 + 16, text("selinux"))
+putb(img, x0 + 23, text("u:object_r:x:s0"))
+putb(img, 1352, text("hello"))
+# ln at 1376 = nid 43: symlink, inline target
+compact(img, 1376, 0xA1FF, 2, 0, 5, 0, 0, 0, 1)
+putb(img, 1408, text("a.txt"))
+# big at 1440 = nid 45: extended inode, flat plain at block 1, 5000 bytes
+put(img, 1440, 1, 2)                    # extended, layout 0
+put(img, 1444, 0x81A4, 2)
+put(img, 1448, 5000, 8)
+put(img, 1456, 1, 4)                    # raw_blkaddr
+put(img, 1464, 1000, 4)
+put(img, 1468, 1000, 4)
+put(img, 1472, 1234567890, 8)
+put(img, 1484, 2, 4)                    # nlink
+k: int = 0
+while k < 5000:
+    img[4096 + k] = (k * 7 + 3) & 255
+    k += 1
+
+e: ErofsImage = erofs_open(img)
+t.ok(e.blksz == 4096 and e.root_nid == 36 and e.blocks == 3 and e.volume_name == "handmade", "superblock fields")
+t.ok(e.build_time == 1700000000 and e.inos == 5, "superblock times")
+r: ErofsInode = erofs_inode(e, e.root_nid)
+t.ok(erofs_kind(r.mode) == "dir" and r.size == 73 and r.nlink == 3, "root inode")
+lst: list[ErofsEntry] = erofs_list_dir(e, e.root_nid)
+got: str = ""
+for en in lst:
+    got += en.name + ","
+t.ok(got == "a.txt,big,ln,", "dir listing: " + got)
+n: int = erofs_lookup(e, "/a.txt")
+t.ok(n == 40, "lookup a.txt")
+t.ok(erofs_lookup(e, "nothing") == -1 and erofs_lookup(e, "a.txt/x") == -1, "lookup missing")
+a: ErofsInode = erofs_inode(e, n)
+t.ok(erofs_read_all(e, a) == text("hello") and a.uid == 1000 and a.gid == 2000, "inline file")
+t.ok(a.mtime == 1700000000, "compact inode mtime from build time")
+xs: list[ErofsXattr] = erofs_xattrs(e, a)
+t.ok(len(xs) == 1 and xs[0].name == "security.selinux" and xs[0].value == text("u:object_r:x:s0"), "inline xattr")
+lnk: ErofsInode = erofs_inode(e, erofs_lookup(e, "ln"))
+t.ok(erofs_readlink(e, lnk) == "a.txt", "symlink")
+b: ErofsInode = erofs_inode(e, erofs_lookup(e, "big"))
+data: list[int] = erofs_read_all(e, b)
+good: bool = len(data) == 5000
+k = 0
+while good and k < 5000:
+    if data[k] != ((k * 7 + 3) & 255):
+        good = False
+    k += 1
+t.ok(good and b.mtime == 1234567890 and b.uid == 1000 and b.nlink == 2, "extended flat plain file")
+part: list[int] = erofs_read(e, b, 4090, 100)
+t.ok(len(part) == 100 and part[0] == data[4090] and part[99] == data[4189], "range read across a block")
+t.ok(len(erofs_read(e, b, 4990, 100)) == 10 and len(erofs_read(e, b, 6000, 10)) == 0, "range read is clamped")
+# chunk based files: a table of block addresses (4 bytes) with a hole, and a table with indexes (8 bytes)
+compact(img, 1504, 0x81A4, 4, 0, 3 * 4096 - 100, 0, 0, 0, 1)
+put(img, 1536, 1, 4)
+put(img, 1540, 0xFFFFFFFF, 4)
+put(img, 1544, 2, 4)
+k = 0
+while k < 4096:
+    img[8192 + k] = (k * 5 + 1) & 255
+    k += 1
+chunked: ErofsInode = erofs_inode(e, 47)
+cd: list[int] = erofs_read_all(e, chunked)
+want: list[int] = img[4096:8192] + [0] * 4096 + img[8192:8192 + 4096 - 100]
+t.ok(len(cd) == 3 * 4096 - 100 and cd == want, "chunk based file with a hole")
+t.ok(erofs_read(e, chunked, 4000, 200) == want[4000:4200], "chunk based range across chunks")
+compact(img, 1568, 0x81A4, 4, 0, 8000, 0x21, 0, 0, 1)
+put(img, 1600, 0, 2)
+put(img, 1602, 0, 2)
+put(img, 1604, 1, 4)
+chunked2: ErofsInode = erofs_inode(e, 49)
+t.ok(erofs_read_all(e, chunked2) == img[4096:4096 + 8000], "chunk based file with chunk indexes")
+put(img, 1602, 3, 2)
+bad6: bool = False
+try:
+    erofs_read_all(e, erofs_inode(e, 49))
+except ValueError:
+    bad6 = True
+t.ok(bad6, "chunk on an extra device rejected")
+nodes: list[ErofsNode] = erofs_walk(e)
+paths: str = ""
+for nd in nodes:
+    paths += "[" + nd.path + ":" + nd.kind + "]"
+t.ok(paths == "[:dir][a.txt:file][big:file][ln:symlink]", "walk: " + paths)
+
+# checksum feature: set it and verify the reader judges it
+put(img, sb + 8, 0x3, 4)
+blk: list[int] = img[1024:4096]
+c: int = crc32c_raw(0xFFFFFFFF, blk, 0, len(blk))
+put(img, sb + 4, c, 4)
+t.ok(erofs_open(img).checksum_ok, "superblock checksum accepted")
+put(img, 2000, 99, 1)
+t.ok(not erofs_open(img).checksum_ok, "superblock checksum mismatch noticed")
+put(img, 2000, 0, 1)
+
+# crc32c known answer: "123456789" -> 0xE3069283 after final inversion
+t.ok((crc32c_raw(0xFFFFFFFF, text("123456789"), 0, 9) ^ 0xFFFFFFFF) == 0xE3069283, "crc32c check value")
+
+# lz4: "abcabcabcabc" as literals "abc" + match(dist 3, len 9)
+lz: list[int] = [0x35, 97, 98, 99, 3, 0]
+t.ok(lz4_block_decompress(lz, 0, len(lz), 12) == text("abcabcabcabc"), "lz4 overlapping match")
+bad1: bool = False
+try:
+    lz4_block_decompress([0x35, 97, 98, 99, 9, 0], 0, 6, 12)
+except ValueError:
+    bad1 = True
+t.ok(bad1, "lz4 bad distance rejected")
+bad2: bool = False
+try:
+    lz4_block_decompress([0x50, 97, 98], 0, 3, 5)
+except ValueError:
+    bad2 = True
+t.ok(bad2, "lz4 truncated literals rejected")
+t.ok(utf8_decode(utf8_encode("a\u00e9\u4e2d")) == "a\u00e9\u4e2d", "utf8 round trip")
+
+# corrupt data
+bad3: bool = False
+try:
+    erofs_open(text("not an image"))
+except ValueError:
+    bad3 = True
+t.ok(bad3, "short data rejected")
+bad4: bool = False
+junk: list[int] = [0] * 4096
+try:
+    erofs_open(junk)
+except ValueError:
+    bad4 = True
+t.ok(bad4, "bad magic rejected")
+bad5: bool = False
+try:
+    erofs_inode(e, 100000)
+except ValueError:
+    bad5 = True
+t.ok(bad5, "inode outside image rejected")
+
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")
