@@ -1,0 +1,14 @@
+{
+  "name": "tigr_erofs",
+  "description": "EROFS (Android read-only filesystem) image reader, extractor and writer in pure Tigr.",
+  "summary": "",
+  "domain": "",
+  "use_when": "",
+  "keywords": [],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "erofs"
+  ],
+  "verified_targets": []
+}
