@@ -15,7 +15,7 @@
     "mkfs",
     "rom"
   ],
-  "latest": "v0.1.0",
+  "latest": "v0.2.0",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_erofs/releases/download/v0.1.0/tigr_erofs-v0.1.0.zip",
@@ -23,6 +23,15 @@
       "date": "2026-12-22",
       "dependencies": {
         "tigr_fs": "v0.2.2",
+        "tigr_win32": "v0.2.2"
+      }
+    },
+    "v0.2.0": {
+      "url": "https://github.com/conkiubebong/tigr_erofs/releases/download/v0.2.0/tigr_erofs-v0.2.0.zip",
+      "sha256": "1b6d129e6e402ecfeaacbc2d8598f8d4a76889e1c71a53d471d8623f40a200fa",
+      "date": "2026-12-23",
+      "dependencies": {
+        "tigr_fs": "v0.2.5",
         "tigr_win32": "v0.2.2"
       }
     }
