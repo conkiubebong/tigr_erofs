@@ -1,7 +1,7 @@
 import tigrfs_windows as fs
-from erofs import ErofsImage, ErofsNode, erofs_walk, erofs_open, erofs_lookup, erofs_inode, erofs_read_all
-from erofs.mkfs import MkNode, MkOptions, mk_dir, mk_file, mk_symlink, mk_special, mk_add, mk_xattr, erofs_build
-from erofs.files import FileReader, erofs_open_file, erofs_file_extract, erofs_file_pack
+from erofs import ErofsImage, ErofsNode, erofs_walk, erofs_open, erofs_lookup, erofs_inode, erofs_read_all, erofs_inode_alg, ErofsXattr, erofs_xattrs
+from erofs.mkfs import MkNode, MkOptions, mk_dir, mk_file, mk_symlink, mk_special, mk_add, mk_find, mk_xattr, mk_hardlink, erofs_build
+from erofs.files import FileReader, erofs_open_file, erofs_file_extract, erofs_file_pack, erofs_file_verify, erofs_worker
 
 
 class Test:
@@ -82,15 +82,15 @@ t.ok(fs.read_file(fs.path_join(out, "rootfs\\bin\\tool")) == pattern(70000, 1), 
 t.ok(fs.file_size(fs.path_join(out, "rootfs\\big.bin")) == 5000000 and fs.read_file(fs.path_join(out, "rootfs\\big.bin")) == pattern(5000000, 2), "extracted file bigger than one chunk")
 t.ok(fs.is_dir(fs.path_join(out, "rootfs\\empty_dir")), "empty directory")
 t.ok(not fs.exists(fs.path_join(out, "rootfs\\bin\\sh")) and not fs.exists(fs.path_join(out, "rootfs\\null")), "symlink and device only in the manifest")
-t.ok(not fs.exists(fs.path_join(out, "rootfs\\bad:name.txt")), "unsafe name not created")
+t.ok(fs.read_file(fs.path_join(out, "rootfs\\bad_name.txt")) == text("windows cannot hold this"), "unsafe name stored under another name")
 man: str = fs.read_text(fs.path_join(out, "erofs.txt"))
-t.ok(man.find("#skipped\tfile\t420\t0\t0\t1700000000\t0\tbad:name.txt") >= 0, "unsafe name noted")
+t.ok(man.find("d\tbad:name.txt\tbad_name.txt") >= 0, "other name noted")
 t.ok(man.find("n\tsymlink\t511\t0\t0\t1700000000\t0\tbin/sh\ttool") >= 0, "symlink in manifest")
 t.ok(man.find("x\tbin\tsecurity.selinux\t") >= 0, "xattr in manifest")
 
 # pack again and read back
 back: str = fs.path_join(base, "back.img")
-t.ok(erofs_file_pack(out, back, "lz4") == 8, "pack count")
+t.ok(erofs_file_pack(out, back, "lz4") == 9, "pack count")
 b: ErofsImage = erofs_open_file(back)
 t.ok(erofs_read_all(b, erofs_inode(b, erofs_lookup(b, "bin/tool"))) == pattern(70000, 1), "repacked file")
 bi: ErofsImage = b
@@ -98,7 +98,7 @@ bn: list[ErofsNode] = erofs_walk(bi)
 names: str = ""
 for x in bn:
     names += x.path + ","
-t.ok(names == ",big.bin,bin,bin/sh,bin/tool,empty_dir,init.rc,null,", "repacked tree: " + names)
+t.ok(names == ",bad:name.txt,big.bin,bin,bin/sh,bin/tool,empty_dir,init.rc,null,", "repacked tree: " + names)
 sh: ErofsNode = bn[0]
 for y in bn:
     if y.path == "bin/sh":
@@ -107,13 +107,50 @@ t.ok(sh.target == "tool", "repacked symlink")
 bin_ino: int = erofs_lookup(b, "bin")
 t.ok(erofs_inode(b, bin_ino).gid == 2000, "repacked owner")
 
+# the manifest remembers the algorithm; "" follows it, "none" overrides it
+t.ok(man.find("compress=lz4\n") >= 0, "manifest names lz4")
+hint1: str = fs.path_join(base, "hint1.img")
+erofs_file_pack(out, hint1, "")
+h1: ErofsImage = erofs_open_file(hint1)
+t.ok(erofs_inode_alg(h1, erofs_inode(h1, erofs_lookup(h1, "bin/tool"))) == "lz4", "empty compress follows the manifest")
+hint2: str = fs.path_join(base, "hint2.img")
+erofs_file_pack(out, hint2, "none")
+h2: ErofsImage = erofs_open_file(hint2)
+t.ok(erofs_inode_alg(h2, erofs_inode(h2, erofs_lookup(h2, "bin/tool"))) == "", "none gives an uncompressed image")
+hint3: str = fs.path_join(base, "hint3.img")
+erofs_file_pack(out, hint3, "lz4hc", 12)
+h3: ErofsImage = erofs_open_file(hint3)
+t.ok(erofs_inode_alg(h3, erofs_inode(h3, erofs_lookup(h3, "bin/tool"))) == "lz4" and erofs_read_all(h3, erofs_inode(h3, erofs_lookup(h3, "big.bin"))) == pattern(5000000, 2), "lz4hc level 12 pack")
+hint4: str = fs.path_join(base, "hint4.img")
+erofs_file_pack(out, hint4, "deflate", 9)
+h4: ErofsImage = erofs_open_file(hint4)
+t.ok(erofs_inode_alg(h4, erofs_inode(h4, erofs_lookup(h4, "bin/tool"))) == "deflate" and erofs_read_all(h4, erofs_inode(h4, erofs_lookup(h4, "bin/tool"))) == pattern(70000, 1), "deflate level 9 pack")
+# a deflate image extracts and repacks as deflate
+out4: str = fs.path_join(base, "out4")
+erofs_file_extract(hint4, out4)
+t.ok(fs.read_text(fs.path_join(out4, "erofs.txt")).find("compress=deflate\n") >= 0, "manifest names deflate")
+t.ok(fs.read_file(fs.path_join(out4, "rootfs\\big.bin")) == pattern(5000000, 2), "deflate image extracts big file")
+hint5: str = fs.path_join(base, "hint5.img")
+erofs_file_pack(out4, hint5, "")
+h5: ErofsImage = erofs_open_file(hint5)
+t.ok(erofs_inode_alg(h5, erofs_inode(h5, erofs_lookup(h5, "bin/tool"))) == "deflate", "repack of a deflate image stays deflate")
+bad_level: bool = False
+try:
+    erofs_file_pack(out4, hint5, "deflate", 10)
+except ValueError:
+    bad_level = True
+t.ok(bad_level, "level out of range rejected")
+
 # a file added to the folder is included
 fs.write_file(fs.path_join(out, "rootfs\\added.txt"), text("new"))
 fs.create_dir_all(fs.path_join(out, "rootfs\\newdir"))
 fs.write_file(fs.path_join(out, "rootfs\\newdir\\inner"), text("deep"))
+fs.write_file(fs.path_join(out, "rootfs\\bin\\byhand"), text("x"))
 erofs_file_pack(out, back, "")
 c: ErofsImage = erofs_open_file(back)
 t.ok(erofs_read_all(c, erofs_inode(c, erofs_lookup(c, "added.txt"))) == text("new") and erofs_read_all(c, erofs_inode(c, erofs_lookup(c, "newdir/inner"))) == text("deep"), "added files packed")
+byhand: list[ErofsXattr] = erofs_xattrs(c, erofs_inode(c, erofs_lookup(c, "bin/byhand")))
+t.ok(len(byhand) == 1 and byhand[0].value == text("u:object_r:system_file:s0"), "an added file takes the label of its directory")
 
 # missing listed file
 fs.remove_file(fs.path_join(out, "rootfs\\init.rc"))
@@ -147,6 +184,49 @@ try:
 except ValueError:
     cutok = True
 t.ok(cutok, "truncated image reports an error instead of crashing")
+
+# case twins, hard links and folders with more than one block, packed by streaming
+tree: MkNode = mk_dir("")
+up: MkNode = mk_dir("Perm")
+low: MkNode = mk_dir("perm")
+mk_add(tree, up)
+mk_add(tree, low)
+mk_add(up, mk_file("A.so", text("upper")))
+mk_add(low, mk_file("a.so", pattern(30000, 3)))
+mk_add(low, mk_file("A.SO", pattern(9000, 4)))
+random: list[int] = []
+seed: int = 7
+while len(random) < 20000:
+    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    random.append((seed >> 16) & 255)
+mk_add(tree, mk_file("noise", random))
+mk_add(tree, mk_file("exact", pattern(8192, 5)))
+mk_add(tree, mk_hardlink("again", mk_find(low, "a.so")))
+many: MkNode = mk_dir("many")
+mk_add(tree, many)
+for q in range(600):
+    mk_add(many, mk_file("file_" + str(q), text("n" + str(q))))
+topt: MkOptions = MkOptions()
+topt.compress = "lz4"
+timg: str = fs.path_join(base, "twins.img")
+fs.write_file(timg, erofs_build(tree, topt))
+tdir: str = fs.path_join(base, "twins")
+erofs_file_extract(timg, tdir)
+tman: str = fs.read_text(fs.path_join(tdir, "erofs.txt"))
+t.ok(tman.find("d\tperm\tperm~2\n") >= 0, "case twin folder renamed on disk")
+t.ok(tman.find("n\thardlink\t") >= 0, "hard link listed once")
+for alg in ["lz4hc", "lz4", "none", "deflate"]:
+    again: str = fs.path_join(base, "twins_" + alg + ".img")
+    erofs_file_pack(tdir, again, alg)
+    diffs: list[str] = erofs_file_verify(again, tdir)
+    t.ok(len(diffs) == 0, "streamed " + alg + " verifies: " + ",".join(diffs))
+    ai: ErofsImage = erofs_open_file(again)
+    t.ok(ai.checksum_ok, "streamed " + alg + " checksum")
+    t.ok(erofs_read_all(ai, erofs_inode(ai, erofs_lookup(ai, "perm/a.so"))) == pattern(30000, 3) and erofs_read_all(ai, erofs_inode(ai, erofs_lookup(ai, "perm/A.SO"))) == pattern(9000, 4) and erofs_read_all(ai, erofs_inode(ai, erofs_lookup(ai, "noise"))) == random, "streamed " + alg + " contents")
+    t.ok(erofs_lookup(ai, "again") == erofs_lookup(ai, "perm/a.so"), "streamed " + alg + " hard link")
+    t.ok(erofs_lookup(ai, "many/..") == ai.root_nid, "dot dot points to the parent " + alg)
+fs.write_file(fs.path_join(tdir, "rootfs\\noise"), pattern(20000, 9))
+t.ok(erofs_file_verify(fs.path_join(base, "twins_lz4hc.img"), tdir) == ["noise: content differs"], "verify finds a changed file")
 
 # real images listed in work\real_erofs.txt (one path per line)
 real: str = ""

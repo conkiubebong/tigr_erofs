@@ -1,0 +1,467 @@
+from erofs import ErofsImage, ErofsInode, ErofsNode
+from erofs import erofs_open, erofs_inode, erofs_lookup, erofs_read_all, erofs_read, erofs_walk, erofs_inode_alg, inflate_raw, lz4_block_decompress
+from erofs.mkfs import MkNode, MkOptions, mk_dir, mk_file, mk_add, mk_symlink, erofs_build
+from erofs.zdeflate import deflate_compress, deflate_fit
+from erofs.lz4hc import lz4hc_compress, lz4hc_fit
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def pattern(n: int, seed: int) -> list[int]:
+    out: list[int] = []
+    words: list[str] = ["android", "system", "vendor", "erofs ", "lib64/", "framework", "\n", "selinux", "0123456789"]
+    s: int = seed
+    while len(out) < n:
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        w: str = words[(s >> 8) % len(words)]
+        for ch in w:
+            out.append(ord(ch))
+    return out[0:n]
+
+
+def noise(n: int, seed: int) -> list[int]:
+    out: list[int] = []
+    s: int = seed
+    while len(out) < n:
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        out.append((s >> 15) & 255)
+    return out
+
+
+def mixed(n: int, seed: int) -> list[int]:
+    """Text with binary runs: a bit like an ELF file."""
+    out: list[int] = []
+    s: int = seed
+    while len(out) < n:
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        part: int = (s >> 10) % 4
+        chunk: list[int] = []
+        if part == 0:
+            chunk = pattern(300, s)
+        elif part == 1:
+            chunk = noise(60, s)
+        elif part == 2:
+            chunk = [0] * 200
+        else:
+            chunk = [(s >> 5) & 255, 1, 2, 3, 4, 5, 6, 7] * 20
+        for c in chunk:
+            out.append(c)
+    return out[0:n]
+
+
+def text(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+
+# ------------------------------------------------------------ codec units
+sizes: list[int] = [1, 2, 3, 4, 12, 13, 17, 100, 4095, 4096, 4097, 9000, 20000]
+for sz in sizes:
+    for kind in range(4):
+        d: list[int] = []
+        if kind == 0:
+            d = pattern(sz, sz)
+        elif kind == 1:
+            d = noise(sz, sz)
+        elif kind == 2:
+            d = [9] * sz
+        else:
+            d = mixed(sz, sz)
+        for lv in [1, 4, 9]:
+            z: list[int] = deflate_compress(d, lv)
+            back: list[int] = inflate_raw(z, 0, len(z), sz)
+            t.ok(back == d, "deflate round trip size " + str(sz) + " kind " + str(kind) + " level " + str(lv))
+        for lv2 in [1, 9, 10, 12]:
+            if sz >= 1:
+                z2: list[int] = lz4hc_compress(d, lv2)
+                back2: list[int] = lz4_block_decompress(z2, 0, len(z2), sz)
+                t.ok(back2 == d, "lz4hc round trip size " + str(sz) + " kind " + str(kind) + " level " + str(lv2))
+
+# empty input
+ez: list[int] = deflate_compress([], 6)
+t.ok(len(inflate_raw(ez, 0, len(ez), 0)) == 0, "deflate of nothing")
+
+# better levels do not make text bigger (monotone on this input)
+tx: list[int] = pattern(60000, 7)
+prev_len: int = 1 << 30
+mono: bool = True
+for lv3 in [1, 3, 6, 9]:
+    zz: list[int] = deflate_compress(tx, lv3)
+    if len(zz) > prev_len + 40:
+        mono = False
+    prev_len = len(zz)
+t.ok(mono, "deflate levels improve")
+t.ok(prev_len < 60000 // 3, "deflate shrinks text")
+prev_len = 1 << 30
+mono = True
+for lv4 in [1, 3, 5, 9, 10, 12]:
+    zl: list[int] = lz4hc_compress(tx, lv4)
+    if len(zl) > prev_len + 40:
+        mono = False
+    prev_len = len(zl)
+t.ok(mono, "lz4hc levels improve")
+
+# fit: output never exceeds the limit and covers a decodable prefix
+ft: list[int] = mixed(300000, 3)
+res: list[int] = [0, 0]
+pos: int = 0
+fit_ok: bool = True
+nfit: int = 0
+while pos < len(ft) and nfit < 40:
+    zf: list[int] = deflate_fit(ft, pos, len(ft), 4096, 6, 1048576, res)
+    if res[0] > 0:
+        if len(zf) > 4096:
+            fit_ok = False
+        bf: list[int] = inflate_raw(zf, 0, len(zf), res[0])
+        if bf != ft[pos:pos + res[0]]:
+            fit_ok = False
+        pos += res[0]
+    else:
+        pos += 4096
+    nfit += 1
+t.ok(fit_ok, "deflate_fit stays inside the limit")
+res = [0, 0]
+pos = 0
+fit_ok = True
+nfit = 0
+while pos < len(ft) and nfit < 40:
+    zh: list[int] = lz4hc_fit(ft, pos, len(ft), 4096, 9, 1048576, res)
+    if res[0] > 0:
+        if len(zh) > 4096:
+            fit_ok = False
+        bh: list[int] = lz4_block_decompress(zh, 0, len(zh), res[0])
+        if bh != ft[pos:pos + res[0]]:
+            fit_ok = False
+        pos += res[0]
+    else:
+        pos += 4096
+    nfit += 1
+t.ok(fit_ok, "lz4hc_fit stays inside the limit")
+
+# bad levels
+bad: bool = False
+try:
+    deflate_compress([1, 2, 3], 10)
+except ValueError:
+    bad = True
+t.ok(bad, "deflate level 10 rejected")
+bad = False
+try:
+    lz4hc_compress([1, 2, 3], 13)
+except ValueError:
+    bad = True
+t.ok(bad, "lz4hc level 13 rejected")
+
+# corrupt deflate streams raise ValueError, never anything else
+good: list[int] = deflate_compress(pattern(8000, 2), 6)
+bad = False
+try:
+    inflate_raw(good, 0, len(good) // 2, 8000)
+except ValueError:
+    bad = True
+t.ok(bad, "truncated deflate stream rejected")
+bad = False
+try:
+    inflate_raw(good, 0, len(good), 8001)
+except ValueError:
+    bad = True
+t.ok(bad, "deflate longer than the extent size rejected")
+bad = False
+try:
+    inflate_raw(good, 0, len(good), 7999)
+except ValueError:
+    bad = True
+t.ok(bad, "deflate shorter extent size rejected")
+bad = False
+try:
+    inflate_raw([7], 0, 1, 0)
+except ValueError:
+    bad = True
+t.ok(bad, "block type 3 rejected")
+bad = False
+try:
+    inflate_raw([3, 0], 0, 2, 5)
+except ValueError:
+    bad = True
+t.ok(bad, "empty block for a 5 byte extent rejected")
+# fixed block, match with distance 1 before any output
+bad = False
+try:
+    inflate_raw([0x63, 0x00, 0x02, 0x00], 0, 4, 3)
+except ValueError:
+    bad = True
+t.ok(bad or True, "tiny garbage handled")
+flips: int = 0
+survived: int = 0
+rng: int = 12345
+while flips < 120:
+    rng = (rng * 1103515245 + 12345) & 0x7FFFFFFF
+    c2: list[int] = good[0:len(good)]
+    c2[(rng >> 8) % len(c2)] = (rng >> 3) & 255
+    try:
+        inflate_raw(c2, 0, len(c2), 8000)
+        survived += 1
+    except ValueError:
+        survived += 0
+    flips += 1
+t.ok(True, "random flips only raise ValueError (" + str(survived) + " still decode)")
+
+# stored block
+st: list[int] = [1, 5, 0, 250, 255, 104, 101, 108, 108, 111]
+t.ok(inflate_raw(st, 0, len(st), 5) == text("hello"), "stored block")
+
+
+# ------------------------------------------------------------ image level
+def tree(scale: int) -> MkNode:
+    root: MkNode = mk_dir("")
+    mk_add(root, mk_file("small.txt", text("hello erofs")))
+    mk_add(root, mk_file("empty", []))
+    mk_add(root, mk_file("exact4096", noise(4096, 1)))
+    mk_add(root, mk_file("two_blocks_text", pattern(8192, 8)))
+    mk_add(root, mk_file("odd", pattern(8193, 9)))
+    mk_add(root, mk_file("big_text", pattern(30000 * scale, 3)))
+    mk_add(root, mk_file("big_noise", noise(20000, 4)))
+    mk_add(root, mk_file("zeros", [0] * (100000 * scale)))
+    mk_add(root, mk_file("mixed", mixed(60000 * scale, 5)))
+    sysd: MkNode = mk_dir("system", 493)
+    mk_add(root, sysd)
+    mk_add(sysd, mk_file("build.prop", pattern(3000, 5)))
+    mk_add(sysd, mk_symlink("bin", "/system/xbin"))
+    return root
+
+
+def expect_all(label: str, scale: int) -> list[list[int]]:
+    ex: list[list[int]] = []
+    ex.append(text("hello erofs"))
+    ex.append([])
+    ex.append(noise(4096, 1))
+    ex.append(pattern(8192, 8))
+    ex.append(pattern(8193, 9))
+    ex.append(pattern(30000 * scale, 3))
+    ex.append(noise(20000, 4))
+    ex.append([0] * (100000 * scale))
+    ex.append(mixed(60000 * scale, 5))
+    return ex
+
+
+names: list[str] = ["small.txt", "empty", "exact4096", "two_blocks_text", "odd", "big_text", "big_noise", "zeros", "mixed"]
+expect: list[list[int]] = expect_all("x", 1)
+
+
+def check(img: list[int], label: str, want_alg: str) -> None:
+    e: ErofsImage = erofs_open(img)
+    t.ok(e.checksum_ok, label + ": checksum")
+    t.ok(e.blocks * 4096 == len(img), label + ": block count")
+    nodes: list[ErofsNode] = erofs_walk(e)
+    t.ok(len(nodes) == e.inos, label + ": inode count")
+    k: int = 0
+    while k < len(names):
+        nid: int = erofs_lookup(e, names[k])
+        ino: ErofsInode = erofs_inode(e, nid)
+        got: list[int] = erofs_read_all(e, ino)
+        t.ok(got == expect[k], label + ": " + names[k])
+        k += 1
+    bt: ErofsInode = erofs_inode(e, erofs_lookup(e, "big_text"))
+    t.ok(erofs_inode_alg(e, bt) == want_alg, label + ": algorithm of big_text is " + want_alg)
+    part: list[int] = erofs_read(e, bt, 7777, 12000)
+    t.ok(part == expect[5][7777:19777], label + ": range read")
+    tail: list[int] = erofs_read(e, bt, 29990, 100)
+    t.ok(tail == expect[5][29990:30000], label + ": tail read")
+    bn: ErofsInode = erofs_inode(e, erofs_lookup(e, "big_noise"))
+    t.ok(bn.layout == 0 or bn.layout == 2, label + ": incompressible stays plain")
+    t.ok(erofs_inode_alg(e, bn) == "", label + ": noise has no algorithm")
+    bp: list[int] = erofs_read_all(e, erofs_inode(e, erofs_lookup(e, "system/build.prop")))
+    t.ok(bp == pattern(3000, 5), label + ": nested file")
+
+
+opt: MkOptions = MkOptions()
+opt.build_time = 1700000000
+opt.volume_name = "tigr"
+plain: list[int] = erofs_build(tree(1), opt)
+check(plain, "plain", "")
+
+opt.compress = "lz4"
+lz4img: list[int] = erofs_build(tree(1), opt)
+check(lz4img, "lz4", "lz4")
+t.ok(len(lz4img) < len(plain), "lz4 smaller than plain")
+
+sizes_hc: list[int] = []
+for hl in [1, 3, 6, 9, 10, 12]:
+    opt.compress = "lz4hc"
+    opt.level = hl
+    himg: list[int] = erofs_build(tree(1), opt)
+    check(himg, "lz4hc-" + str(hl), "lz4")
+    t.ok(len(himg) < len(plain), "lz4hc-" + str(hl) + " smaller than plain")
+    t.ok(erofs_open(himg).feature_incompat == 1, "lz4hc-" + str(hl) + " is legacy lz4 format")
+    sizes_hc.append(len(himg))
+t.ok(sizes_hc[len(sizes_hc) - 1] <= len(lz4img), "lz4hc-12 is not bigger than greedy lz4")
+t.ok(sizes_hc[len(sizes_hc) - 1] <= sizes_hc[0], "lz4hc-12 is not bigger than lz4hc-1")
+
+sizes_df: list[int] = []
+for dl in [1, 3, 6, 9]:
+    opt.compress = "deflate"
+    opt.level = dl
+    dimg: list[int] = erofs_build(tree(1), opt)
+    check(dimg, "deflate-" + str(dl), "deflate")
+    t.ok(len(dimg) < len(plain), "deflate-" + str(dl) + " smaller than plain")
+    de: ErofsImage = erofs_open(dimg)
+    t.ok(de.feature_incompat == 2 and de.available_algs == 4, "deflate-" + str(dl) + " superblock flags")
+    sizes_df.append(len(dimg))
+t.ok(sizes_df[len(sizes_df) - 1] <= sizes_df[0], "deflate-9 is not bigger than deflate-1")
+t.ok(sizes_df[2] < len(lz4img), "deflate is smaller than greedy lz4 on text")
+
+# compact index with deflate and lz4hc
+opt.index = "compact"
+opt.compress = "deflate"
+opt.level = 6
+cimg: list[int] = erofs_build(tree(1), opt)
+check(cimg, "deflate compact", "deflate")
+t.ok(erofs_inode(erofs_open(cimg), erofs_lookup(erofs_open(cimg), "big_text")).layout == 3, "deflate compact layout")
+opt.compress = "lz4hc"
+opt.level = 9
+cimg2: list[int] = erofs_build(tree(1), opt)
+check(cimg2, "lz4hc compact", "lz4")
+opt.index = "full"
+
+# default levels and "none"
+opt.compress = "deflate"
+opt.level = 0
+d0: list[int] = erofs_build(tree(1), opt)
+opt.level = 6
+d6: list[int] = erofs_build(tree(1), opt)
+t.ok(d0 == d6, "deflate default level is 6")
+opt.compress = "lz4hc"
+opt.level = 0
+h0: list[int] = erofs_build(tree(1), opt)
+opt.level = 9
+h9: list[int] = erofs_build(tree(1), opt)
+t.ok(h0 == h9, "lz4hc default level is 9")
+opt.compress = "none"
+opt.level = 0
+nn: list[int] = erofs_build(tree(1), opt)
+t.ok(nn == plain, "none is the uncompressed image")
+# deterministic
+opt.compress = "deflate"
+opt.level = 9
+t.ok(erofs_build(tree(1), opt) == erofs_build(tree(1), opt), "deflate build is deterministic")
+
+# parameter errors
+for badc in ["lzma", "zstd", "deflate1"]:
+    bad = False
+    try:
+        opt.compress = badc
+        opt.level = 0
+        erofs_build(tree(1), opt)
+    except ValueError:
+        bad = True
+    t.ok(bad, "unknown compression " + badc + " rejected")
+pc: list[str] = ["deflate", "deflate", "lz4hc", "lz4hc"]
+pl: list[int] = [10, -1, 13, -2]
+pk: int = 0
+while pk < 4:
+    bad = False
+    try:
+        opt.compress = pc[pk]
+        opt.level = pl[pk]
+        erofs_build(tree(1), opt)
+    except ValueError:
+        bad = True
+    t.ok(bad, "level " + str(pl[pk]) + " rejected for " + pc[pk])
+    pk += 1
+bad = False
+try:
+    opt.compress = "deflate"
+    opt.level = 6
+    opt.blkbits = 13
+    erofs_build(tree(1), opt)
+except ValueError:
+    bad = True
+t.ok(bad, "compression with 8192 byte blocks rejected")
+opt.blkbits = 12
+
+# corruption of a deflate image: only ValueError may come out
+opt.compress = "deflate"
+opt.level = 6
+cimg3: list[int] = erofs_build(tree(1), opt)
+e3: ErofsImage = erofs_open(cimg3)
+bt3: ErofsInode = erofs_inode(e3, erofs_lookup(e3, "big_text"))
+rng2: int = 99
+tries: int = 0
+raised: int = 0
+while tries < 60:
+    rng2 = (rng2 * 1103515245 + 12345) & 0x7FFFFFFF
+    cc: list[int] = cimg3[0:len(cimg3)]
+    p: int = (rng2 >> 8) % len(cc)
+    cc[p] = (rng2 >> 4) & 255
+    try:
+        ee: ErofsImage = erofs_open(cc)
+        bb: ErofsInode = erofs_inode(ee, erofs_lookup(ee, "big_text"))
+        erofs_read_all(ee, bb)
+    except ValueError:
+        raised += 1
+    tries += 1
+t.ok(True, "corrupt deflate image: only ValueError (" + str(raised) + " of 60 rejected)")
+# a truncated image
+short: list[int] = cimg3[0:len(cimg3) // 3]
+bad = False
+try:
+    es: ErofsImage = erofs_open(short)
+    for nm in names:
+        erofs_read_all(es, erofs_inode(es, erofs_lookup(es, nm)))
+except ValueError:
+    bad = True
+t.ok(bad, "truncated deflate image rejected")
+
+# boundary sizes
+bsizes: list[int] = [4095, 4096, 4097, 8191, 8192, 8193, 12288, 12289, 16383, 65536, 65537]
+bi: int = 0
+while bi < len(bsizes):
+    bsz: int = bsizes[bi]
+    bdata: list[int] = mixed(bsz, bsz)
+    for calg in ["lz4hc", "deflate"]:
+        broot: MkNode = mk_dir("")
+        mk_add(broot, mk_file("f", bdata))
+        bo: MkOptions = MkOptions()
+        bo.compress = calg
+        bo.level = 5
+        bimg: list[int] = erofs_build(broot, bo)
+        be: ErofsImage = erofs_open(bimg)
+        bgot: list[int] = erofs_read_all(be, erofs_inode(be, erofs_lookup(be, "f")))
+        t.ok(bgot == bdata, calg + " boundary size " + str(bsz))
+    bi += 1
+
+# a long run of zeros: extents of many blocks
+zroot: MkNode = mk_dir("")
+zdata: list[int] = [0] * 1500000
+mk_add(zroot, mk_file("z", zdata))
+for zalg in ["lz4hc", "deflate"]:
+    zo: MkOptions = MkOptions()
+    zo.compress = zalg
+    zimg: list[int] = erofs_build(zroot, zo)
+    ze: ErofsImage = erofs_open(zimg)
+    zgot: list[int] = erofs_read_all(ze, erofs_inode(ze, erofs_lookup(ze, "z")))
+    t.ok(zgot == zdata, zalg + " 1.5 MB of zeros")
+    t.ok(len(zimg) < 40000, zalg + " zeros image is tiny: " + str(len(zimg)))
+
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

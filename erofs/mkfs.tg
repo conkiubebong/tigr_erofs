@@ -18,6 +18,8 @@ Written from the on-disk format description; see LICENSE-UPSTREAM.
 
 from erofs import ErofsXattr, crc32c_raw, utf8_encode
 from erofs import S_IFREG, S_IFDIR, S_IFLNK, S_IFCHR, S_IFBLK, S_IFIFO, S_IFSOCK, EROFS_MAGIC, SUPER_OFFSET
+from erofs.lz4hc import lz4hc_fit
+from erofs.zdeflate import deflate_fit
 
 _ids: list[int] = [0]
 
@@ -29,6 +31,7 @@ class MkOptions:
     uuid: list[int]
     checksum: bool
     compress: str
+    level: int
     max_pcluster: int
     index: str
 
@@ -40,6 +43,7 @@ class MkOptions:
         self.uuid = [0] * 16
         self.checksum = True
         self.compress = ""
+        self.level = 0
         self.max_pcluster = 16
 
 
@@ -78,6 +82,10 @@ class MkNode:
     cext_kind: list[int]
     cext_blk: list[int]
     cblocks: int
+    source: str               # host file holding the data (streaming writer); '' = use data
+    fsize: int                # size of source
+    link: MkNode              # the node this entry is a hard link of (itself when it is not one)
+    parent: MkNode
 
     def __init__(self) -> None:
         _ids[0] += 1
@@ -112,6 +120,21 @@ class MkNode:
         self.cext_kind = []
         self.cext_blk = []
         self.cblocks = 0
+        self.source = ""
+        self.fsize = 0
+        self.link = self
+        self.parent = self
+
+
+def mk_hardlink(name: str, target: MkNode) -> MkNode:
+    """A second name for 	arget (not a directory). Add it with mk_add."""
+    if target.kind == "dir":
+        raise ValueError("erofs: a directory cannot be hard linked")
+    n: MkNode = MkNode()
+    n.name = name
+    n.kind = target.kind
+    n.link = target.link
+    return n
 
 
 def mk_dir(name: str, mode: int = 493, uid: int = 0, gid: int = 0) -> MkNode:
@@ -175,7 +198,8 @@ def mk_add(parent: MkNode, child: MkNode) -> None:
     nm: str = child.name
     if nm == "" or nm == "." or nm == ".." or nm.find("/") >= 0 or nm.find(chr(0)) >= 0:
         raise ValueError("erofs: bad file name '" + nm + "'")
-    if len(utf8_encode(nm)) > 255:
+    nmb: list[int] = utf8_encode(nm)
+    if len(nmb) > 255:
         raise ValueError("erofs: file name is longer than 255 bytes")
     for c in parent.children:
         if c.name == nm:
@@ -414,14 +438,24 @@ def lz4_block_compress_fit(src: list[int], start: int, wend: int, limit: int, re
         j -= 1
     base: int = 0
     e: int = 0
-    if j > 0:
-        base = s_cum[j - 1]
-        e = s_lit[j - 1] + s_litlen[j - 1] + s_mlen[j - 1]
-    ell: int = limit - base - 1
-    while ell > 0 and 1 + _ext(ell) + ell > limit - base:
-        ell -= 1
-    if ell > n - e:
-        ell = n - e
+    ell: int = 0
+    while True:
+        base = 0
+        e = 0
+        if j > 0:
+            base = s_cum[j - 1]
+            e = s_lit[j - 1] + s_litlen[j - 1] + s_mlen[j - 1]
+        ell = limit - base - 1
+        while ell > 0 and 1 + _ext(ell) + ell > limit - base:
+            ell -= 1
+        if ell > n - e:
+            ell = n - e
+        # LZ4 end of block: 5 literals at least, and the last match starts 12 bytes
+        # or more before the end. A cut can break this; then give up that sequence.
+        if j > 0 and (ell < 5 or s_mlen[j - 1] + ell < 12):
+            j -= 1
+            continue
+        break
     out: list[int] = []
     k: int = 0
     while k < j:
@@ -470,9 +504,10 @@ def lz4_block_compress(src: list[int]) -> list[int]:
 
 # ------------------------------------------------------------ compression
 
-def _compress_file(n: MkNode, blksz: int, maxp: int) -> None:
+def _compress_file(n: MkNode, blksz: int, maxp: int, calg: str, level: int) -> None:
     """Split a file into extents and compress them; leaves the result in
-    n.cdata / n.cext_*; n.cblocks = 0 when compression does not pay."""
+    n.cdata / n.cext_*; n.cblocks = 0 when compression does not pay.
+    `calg` is "lz4", "lz4hc" or "deflate"."""
     size: int = len(n.data)
     n.cdata = []
     n.cext_start = []
@@ -482,7 +517,9 @@ def _compress_file(n: MkNode, blksz: int, maxp: int) -> None:
     pos: int = 0
     blk: int = 0
     res: list[int] = [0]
+    hres: list[int] = [0, 0]
     window: int = maxp * blksz
+    maxin: int = 256 * blksz
     while pos < size:
         wend: int = pos + window
         if wend > size:
@@ -490,19 +527,30 @@ def _compress_file(n: MkNode, blksz: int, maxp: int) -> None:
         covered: int = 0
         comp: list[int] = []
         if wend - pos > blksz:
-            comp = lz4_block_compress_fit(n.data, pos, wend, blksz, res)
-            covered = res[0]
+            if calg == "lz4":
+                comp = lz4_block_compress_fit(n.data, pos, wend, blksz, res)
+                covered = res[0]
+            elif calg == "lz4hc":
+                comp = lz4hc_fit(n.data, pos, size, blksz, level, maxin, hres)
+                covered = hres[0]
+            else:
+                comp = deflate_fit(n.data, pos, size, blksz, level, maxin, hres)
+                covered = hres[0]
         n.cext_start.append(pos)
         n.cext_blk.append(blk)
         if covered > blksz:
             n.cext_kind.append(1)
             z: int = blksz - len(comp)
             pad: int = 0
+            if calg == "deflate":
+                for c0 in comp:
+                    n.cdata.append(c0)
             while pad < z:
                 n.cdata.append(0)
                 pad += 1
-            for c in comp:
-                n.cdata.append(c)
+            if calg != "deflate":
+                for c in comp:
+                    n.cdata.append(c)
             pos += covered
         else:
             n.cext_kind.append(0)
@@ -525,10 +573,11 @@ def _compress_file(n: MkNode, blksz: int, maxp: int) -> None:
 
 def _plan_dir(n: MkNode, blksz: int) -> None:
     names: list[list[int]] = [[46], [46, 46]]
-    kids: list[MkNode] = [n, n]
+    kids: list[MkNode] = [n, n.parent]
     for c in n.children:
-        names.append(utf8_encode(c.name))
-        kids.append(c)
+        cb: list[int] = utf8_encode(c.name)
+        names.append(cb)
+        kids.append(c.link)
     order: list[int] = _sort_idx(names)
     n.dir_names = []
     n.dir_kids = []
@@ -663,26 +712,44 @@ def _write_compact(img: list[int], ebase: int, total: int, et: list[int], elo: l
         a += 2
         pos += 8
 
-def erofs_build(root: MkNode, opt: MkOptions) -> list[int]:
-    """Build an image from the tree under `root` (a directory) and return its
-    bytes. Raises ValueError for unsupported input."""
-    if root.kind != "dir":
-        raise ValueError("erofs: the root must be a directory")
+def erofs_check_options(opt: MkOptions) -> str:
+    """Validate the options; returns the compression name ("" = none)."""
     if opt.blkbits < 9 or opt.blkbits > 16:
         raise ValueError("erofs: unsupported block size bits")
-    if opt.compress != "" and opt.compress != "lz4":
+    calg: str = opt.compress
+    if calg == "none":
+        calg = ""
+    if calg != "" and calg != "lz4" and calg != "lz4hc" and calg != "deflate":
         raise ValueError("erofs: unknown compression " + opt.compress)
-    if opt.compress == "lz4" and opt.blkbits != 12:
-        raise ValueError("erofs: lz4 compression needs 4096 byte blocks")
-    blksz: int = 1 << opt.blkbits
-    # 1. collect the inodes (preorder, children by name)
+    if calg == "lz4hc" and (opt.level < 0 or opt.level > 12):
+        raise ValueError("erofs: lz4hc level must be 1..12")
+    if calg == "deflate" and (opt.level < 0 or opt.level > 9):
+        raise ValueError("erofs: deflate level must be 1..9")
+    if calg != "" and opt.blkbits != 12:
+        raise ValueError("erofs: compression needs 4096 byte blocks")
+    return calg
+
+
+def erofs_level(calg: str, level: int) -> int:
+    """The level to use: 0 means the default of the algorithm."""
+    if level != 0:
+        return level
+    if calg == "deflate":
+        return 6
+    return 9
+
+
+def erofs_collect(root: MkNode) -> list[MkNode]:
+    """The inodes of the tree in image order (preorder, children by name), with their link
+    counts and parents set. Hard link entries are not listed; their target is."""
     order: list[MkNode] = []
     seen: dict[int, bool] = {}
     stack: list[MkNode] = [root]
     root.refs = 0
+    root.parent = root
     while len(stack) > 0:
         cur: MkNode = stack[len(stack) - 1]
-        stack = stack[0:len(stack) - 1]
+        stack.pop()
         if cur.uid_ in seen:
             continue
         seen[cur.uid_] = True
@@ -691,11 +758,15 @@ def erofs_build(root: MkNode, opt: MkOptions) -> list[int]:
         if cur.kind == "dir":
             keys: list[list[int]] = []
             for c in cur.children:
-                keys.append(utf8_encode(c.name))
+                kb: list[int] = utf8_encode(c.name)
+                keys.append(kb)
             idx: list[int] = _sort_idx(keys)
             r: int = len(idx) - 1
             while r >= 0:
-                stack.append(cur.children[idx[r]])
+                kid: MkNode = cur.children[idx[r]]
+                if kid.link.uid_ == kid.uid_:
+                    kid.parent = cur
+                    stack.append(kid)
                 r -= 1
     # reference counts
     for nd in order:
@@ -705,204 +776,191 @@ def erofs_build(root: MkNode, opt: MkOptions) -> list[int]:
                 if c2.kind == "dir":
                     nd.refs += 1
                 else:
-                    c2.refs += 1
-    # 2. sizes, layout kind, metadata positions
-    pos: int = 1152
-    for nd2 in order:
-        t: int = _type_bits(nd2.kind)
-        nd2.mode = nd2.mode & 0xFFF
-        size: int = 0
-        if nd2.kind == "file":
-            size = len(nd2.data)
-        elif nd2.kind == "symlink":
-            nd2.data = utf8_encode(nd2.target)
-            size = len(nd2.data)
-        elif nd2.kind == "dir":
-            _plan_dir(nd2, blksz)
-            size = nd2.dsize
-        nd2.xbytes = _xattr_bytes(nd2.xattrs)
-        mt: int = nd2.mtime
-        if mt < 0:
-            mt = opt.build_time
-            nd2.mtime = mt
-        nd2.ext = False
-        if mt != opt.build_time or nd2.uid > 65535 or nd2.gid > 65535 or nd2.refs > 65535 or size > 0xFFFFFFFF:
-            nd2.ext = True
-        nd2.isize = 32
-        if nd2.ext:
-            nd2.isize = 64
-        nd2.nblocks = 0
-        nd2.inline_len = 0
-        nd2.cblocks = 0
-        use_z: bool = False
-        if opt.compress == "lz4" and nd2.kind == "file" and size >= 2 * blksz:
-            _compress_file(nd2, blksz, opt.max_pcluster)
-            if nd2.cblocks > 0 and nd2.cblocks < (size + blksz - 1) // blksz:
-                use_z = True
-            else:
-                nd2.cblocks = 0
-                nd2.cdata = []
-        pos = (pos + 31) // 32 * 32
-        xs: int = len(nd2.xbytes)
-        if use_z:
-            nd2.layout = 1
-            ntot: int = (size + blksz - 1) // blksz
-            hoff: int = (pos + nd2.isize + xs + 7) // 8 * 8
-            nd2.meta_off = pos
-            if opt.index == "compact":
-                nd2.layout = 3
-                pos = hoff + 8 + _compact_bytes(hoff + 8, ntot)
-            else:
-                pos = hoff + 16 + ntot * 8
-            nd2.nblocks = nd2.cblocks
+                    c2.link.refs += 1
+    return order
+
+
+def erofs_node_size(nd: MkNode, blksz: int) -> int:
+    """Data size of a node; plans the directory blocks and encodes symlink targets."""
+    if nd.kind == "file":
+        if nd.source != "":
+            return nd.fsize
+        return len(nd.data)
+    if nd.kind == "symlink":
+        nd.data = utf8_encode(nd.target)
+        return len(nd.data)
+    if nd.kind == "dir":
+        _plan_dir(nd, blksz)
+        return nd.dsize
+    return 0
+
+
+def erofs_place(nd: MkNode, pos: int, opt: MkOptions, size: int, use_z: bool) -> int:
+    """Choose the inode form and data layout of `nd` and give it its place in the metadata
+    area (which starts on a block boundary) at or after `pos`; returns the position after it.
+    With `use_z` the node's cblocks holds the number of compressed blocks."""
+    blksz: int = 1 << opt.blkbits
+    t: int = _type_bits(nd.kind)
+    nd.mode = nd.mode & 0xFFF
+    nd.xbytes = _xattr_bytes(nd.xattrs)
+    mt: int = nd.mtime
+    if mt < 0:
+        mt = opt.build_time
+        nd.mtime = mt
+    nd.ext = False
+    if mt != opt.build_time or nd.uid > 65535 or nd.gid > 65535 or nd.refs > 65535 or size > 0xFFFFFFFF:
+        nd.ext = True
+    nd.isize = 32
+    if nd.ext:
+        nd.isize = 64
+    nd.nblocks = 0
+    nd.inline_len = 0
+    pos = (pos + 31) // 32 * 32
+    xs: int = len(nd.xbytes)
+    if use_z:
+        nd.layout = 1
+        ntot: int = (size + blksz - 1) // blksz
+        hoff: int = (pos + nd.isize + xs + 7) // 8 * 8
+        nd.meta_off = pos
+        if opt.index == "compact":
+            nd.layout = 3
+            pos = hoff + 8 + _compact_bytes(hoff + 8, ntot)
         else:
-            full: int = size // blksz
-            tail: int = size - full * blksz
-            nd2.layout = 0
-            nd2.nblocks = full
-            if tail > 0:
-                need: int = nd2.isize + xs + tail
-                if pos % blksz + need <= blksz:
-                    nd2.layout = 2
-                    nd2.inline_len = tail
-                elif need <= blksz:
-                    pos = (pos + blksz - 1) // blksz * blksz
-                    nd2.layout = 2
-                    nd2.inline_len = tail
-                else:
-                    nd2.nblocks = full + 1
-            nd2.meta_off = pos
-            pos = pos + nd2.isize + xs + nd2.inline_len
-        nd2.mode = nd2.mode | t
-    meta_end: int = (pos + 31) // 32 * 32
-    data_blk: int = (meta_end + blksz - 1) // blksz
-    nxt: int = data_blk
-    for nd3 in order:
-        nd3.nid = nd3.meta_off // 32
-        nd3.first_blk = nxt
-        nxt += nd3.nblocks
-    if root.nid > 65535:
+            pos = hoff + 16 + ntot * 8
+        nd.nblocks = nd.cblocks
+    else:
+        nd.cblocks = 0
+        full: int = size // blksz
+        tail: int = size - full * blksz
+        nd.layout = 0
+        nd.nblocks = full
+        if tail > 0:
+            need: int = nd.isize + xs + tail
+            if pos % blksz + need <= blksz:
+                nd.layout = 2
+                nd.inline_len = tail
+            elif need <= blksz:
+                pos = (pos + blksz - 1) // blksz * blksz
+                nd.layout = 2
+                nd.inline_len = tail
+            else:
+                nd.nblocks = full + 1
+        nd.meta_off = pos
+        pos = pos + nd.isize + xs + nd.inline_len
+    nd.mode = nd.mode | t
+    return pos
+
+
+def erofs_put_inode(buf: list[int], nd: MkNode, size: int, calg: str, blksz: int) -> int:
+    """Write the inode of `nd` (header, xattrs and, for a compressed file, the cluster index)
+    into the metadata buffer. nid, first_blk and cext_* must be set. Returns the offset of
+    the inline data."""
+    o: int = nd.meta_off
+    icount: int = 0
+    if len(nd.xbytes) > 0:
+        icount = 1 + (len(nd.xbytes) - 12) // 4
+    fmt: int = nd.layout << 1
+    iu: int = nd.first_blk
+    compressed: bool = nd.layout == 1 or nd.layout == 3
+    if nd.nblocks == 0 and not compressed:
+        iu = 0
+    if compressed:
+        iu = nd.cblocks
+    if nd.kind == "chardev" or nd.kind == "blockdev":
+        iu = _enc_rdev(nd.rdev)
+    elif nd.kind == "fifo" or nd.kind == "socket":
+        iu = 0
+    if nd.ext:
+        _put(buf, o, fmt | 1, 2)
+        _put(buf, o + 2, icount, 2)
+        _put(buf, o + 4, nd.mode, 2)
+        _put(buf, o + 8, size, 8)
+        _put(buf, o + 16, iu, 4)
+        _put(buf, o + 20, nd.nid, 4)
+        _put(buf, o + 24, nd.uid, 4)
+        _put(buf, o + 28, nd.gid, 4)
+        _put(buf, o + 32, nd.mtime, 8)
+        _put(buf, o + 44, nd.refs, 4)
+    else:
+        _put(buf, o, fmt, 2)
+        _put(buf, o + 2, icount, 2)
+        _put(buf, o + 4, nd.mode, 2)
+        _put(buf, o + 6, nd.refs, 2)
+        _put(buf, o + 8, size, 4)
+        _put(buf, o + 16, iu, 4)
+        _put(buf, o + 20, nd.nid, 4)
+        _put(buf, o + 24, nd.uid, 2)
+        _put(buf, o + 26, nd.gid, 2)
+    doff: int = o + nd.isize
+    _putb(buf, doff, nd.xbytes)
+    doff += len(nd.xbytes)
+    if not compressed:
+        return doff
+    hoff2: int = (doff + 7) // 8 * 8
+    # map header: lz4, cluster bits = block bits; advise bit 0 = 2 byte compact indexes
+    if calg == "deflate":
+        buf[hoff2 + 6] = 2
+    ntot: int = (size + blksz - 1) // blksz
+    et: list[int] = [0] * ntot
+    elo: list[int] = [0] * ntot
+    ed1: list[int] = [0] * ntot
+    epb: list[int] = [0] * ntot
+    lcn: int = 0
+    cur_head: int = 0
+    nexti: int = 0
+    while lcn < ntot:
+        lo_s: int = lcn * blksz
+        hi_s: int = lo_s + blksz
+        if nexti < len(nd.cext_start) and nd.cext_start[nexti] < hi_s:
+            et[lcn] = nd.cext_kind[nexti]
+            elo[lcn] = nd.cext_start[nexti] - lo_s
+            epb[lcn] = nd.first_blk + nd.cext_blk[nexti]
+            cur_head = lcn
+            nexti += 1
+        else:
+            nh: int = ntot
+            if nexti < len(nd.cext_start):
+                nh = nd.cext_start[nexti] // blksz
+            d1: int = nh - lcn
+            if d1 > 2047:
+                d1 = 2047
+            et[lcn] = 2
+            elo[lcn] = lcn - cur_head
+            ed1[lcn] = d1
+            if elo[lcn] > 2047:
+                raise ValueError("erofs: compressed extent spans too many clusters")
+        lcn += 1
+    if nd.layout == 1:
+        lcn = 0
+        while lcn < ntot:
+            ip: int = hoff2 + 16 + lcn * 8
+            _put(buf, ip, et[lcn], 2)
+            if et[lcn] == 2:
+                _put(buf, ip + 4, elo[lcn], 2)
+                _put(buf, ip + 6, ed1[lcn], 2)
+            else:
+                _put(buf, ip + 2, elo[lcn], 2)
+                _put(buf, ip + 4, epb[lcn], 4)
+            lcn += 1
+    else:
+        _put(buf, hoff2 + 4, 1, 2)
+        _write_compact(buf, hoff2 + 8, ntot, et, elo, ed1, epb)
+    return doff
+
+
+def erofs_dir_data(n: MkNode, blksz: int) -> list[int]:
+    """The directory blocks of `n` (planned by erofs_node_size; nids must be set)."""
+    return _dir_bytes(n, blksz)
+
+
+def erofs_super(img: list[int], opt: MkOptions, calg: str, root_nid: int, inodes: int, blocks: int, meta_blk: int) -> None:
+    """Write the superblock into `img`, a buffer holding at least the first block of the image;
+    the checksum covers what the rest of that block holds."""
+    blksz: int = 1 << opt.blkbits
+    if root_nid > 65535:
         raise ValueError("erofs: root inode number does not fit the superblock")
-    total_blocks: int = nxt
-    img: list[int] = [0] * (total_blocks * blksz)
-    # 3. emit inodes and data
-    for nd4 in order:
-        size2: int = 0
-        body: list[int] = []
-        if nd4.kind == "dir":
-            body = _dir_bytes(nd4, blksz)
-            size2 = len(body)
-        elif nd4.kind == "file" or nd4.kind == "symlink":
-            body = nd4.data
-            size2 = len(body)
-        o: int = nd4.meta_off
-        icount: int = 0
-        if len(nd4.xbytes) > 0:
-            icount = 1 + (len(nd4.xbytes) - 12) // 4
-        fmt: int = nd4.layout << 1
-        iu: int = nd4.first_blk
-        if nd4.nblocks == 0 and nd4.layout != 1:
-            iu = 0
-        if nd4.layout == 1:
-            iu = nd4.cblocks
-        if nd4.kind == "chardev" or nd4.kind == "blockdev":
-            iu = _enc_rdev(nd4.rdev)
-        elif nd4.kind == "fifo" or nd4.kind == "socket":
-            iu = 0
-        if nd4.ext:
-            _put(img, o, fmt | 1, 2)
-            _put(img, o + 2, icount, 2)
-            _put(img, o + 4, nd4.mode, 2)
-            _put(img, o + 8, size2, 8)
-            _put(img, o + 16, iu, 4)
-            _put(img, o + 20, nd4.nid, 4)
-            _put(img, o + 24, nd4.uid, 4)
-            _put(img, o + 28, nd4.gid, 4)
-            _put(img, o + 32, nd4.mtime, 8)
-            _put(img, o + 44, nd4.refs, 4)
-        else:
-            _put(img, o, fmt, 2)
-            _put(img, o + 2, icount, 2)
-            _put(img, o + 4, nd4.mode, 2)
-            _put(img, o + 6, nd4.refs, 2)
-            _put(img, o + 8, size2, 4)
-            _put(img, o + 16, iu, 4)
-            _put(img, o + 20, nd4.nid, 4)
-            _put(img, o + 24, nd4.uid, 2)
-            _put(img, o + 26, nd4.gid, 2)
-        doff: int = o + nd4.isize
-        _putb(img, doff, nd4.xbytes)
-        doff += len(nd4.xbytes)
-        if nd4.layout == 1 or nd4.layout == 3:
-            hoff2: int = (doff + 7) // 8 * 8
-            # map header: lz4, cluster bits = block bits; advise bit 0 = 2 byte compact indexes
-            img[hoff2 + 6] = 0
-            img[hoff2 + 7] = 0
-            ntot2: int = (size2 + blksz - 1) // blksz
-            et: list[int] = [0] * ntot2
-            elo: list[int] = [0] * ntot2
-            ed1: list[int] = [0] * ntot2
-            epb: list[int] = [0] * ntot2
-            lcn: int = 0
-            cur_head: int = 0
-            nexti: int = 0
-            while lcn < ntot2:
-                lo_s: int = lcn * blksz
-                hi_s: int = lo_s + blksz
-                if nexti < len(nd4.cext_start) and nd4.cext_start[nexti] < hi_s:
-                    et[lcn] = nd4.cext_kind[nexti]
-                    elo[lcn] = nd4.cext_start[nexti] - lo_s
-                    epb[lcn] = nd4.first_blk + nd4.cext_blk[nexti]
-                    cur_head = lcn
-                    nexti += 1
-                else:
-                    nh: int = ntot2
-                    if nexti < len(nd4.cext_start):
-                        nh = nd4.cext_start[nexti] // blksz
-                    d1: int = nh - lcn
-                    if d1 > 2047:
-                        d1 = 2047
-                    et[lcn] = 2
-                    elo[lcn] = lcn - cur_head
-                    ed1[lcn] = d1
-                    if elo[lcn] > 2047:
-                        raise ValueError("erofs: compressed extent spans too many clusters")
-                lcn += 1
-            if nd4.layout == 1:
-                lcn = 0
-                while lcn < ntot2:
-                    ip: int = hoff2 + 16 + lcn * 8
-                    _put(img, ip, et[lcn], 2)
-                    if et[lcn] == 2:
-                        _put(img, ip + 4, elo[lcn], 2)
-                        _put(img, ip + 6, ed1[lcn], 2)
-                    else:
-                        _put(img, ip + 2, elo[lcn], 2)
-                        _put(img, ip + 4, epb[lcn], 4)
-                    lcn += 1
-            else:
-                _put(img, hoff2 + 4, 1, 2)
-                _write_compact(img, hoff2 + 8, ntot2, et, elo, ed1, epb)
-            _putb(img, nd4.first_blk * blksz, nd4.cdata)
-        else:
-            full2: int = size2 // blksz
-            bs: int = nd4.first_blk * blksz
-            if nd4.layout == 2:
-                if full2 > 0:
-                    j2: int = 0
-                    while j2 < full2 * blksz:
-                        img[bs + j2] = body[j2]
-                        j2 += 1
-                j3: int = 0
-                while j3 < nd4.inline_len:
-                    img[doff + j3] = body[full2 * blksz + j3]
-                    j3 += 1
-            else:
-                j4: int = 0
-                while j4 < size2:
-                    img[bs + j4] = body[j4]
-                    j4 += 1
-    # 4. superblock
+    if blocks > 0xFFFFFFFF:
+        raise ValueError("erofs: image has too many blocks")
     sb: int = SUPER_OFFSET
     _put(img, sb, EROFS_MAGIC, 4)
     comp: int = 2
@@ -910,20 +968,91 @@ def erofs_build(root: MkNode, opt: MkOptions) -> list[int]:
         comp = comp | 1
     _put(img, sb + 8, comp, 4)
     img[sb + 12] = opt.blkbits
-    _put(img, sb + 14, root.nid, 2)
-    _put(img, sb + 16, len(order), 8)
+    _put(img, sb + 14, root_nid, 2)
+    _put(img, sb + 16, inodes, 8)
     _put(img, sb + 24, opt.build_time, 8)
-    _put(img, sb + 36, total_blocks, 4)
+    _put(img, sb + 36, blocks, 4)
+    _put(img, sb + 40, meta_blk, 4)
     _putb(img, sb + 48, opt.uuid)
     vn: list[int] = utf8_encode(opt.volume_name)
     if len(vn) > 16:
         raise ValueError("erofs: volume name is longer than 16 bytes")
     _putb(img, sb + 64, vn)
     inc: int = 0
-    if opt.compress == "lz4":
+    if calg == "lz4" or calg == "lz4hc":
         inc = 1
+    elif calg == "deflate":
+        inc = 2
+        _put(img, sb + 84, 4, 2)
+        _put(img, sb + 128, 6, 2)
+        img[sb + 130] = 15
     _put(img, sb + 80, inc, 4)
     if opt.checksum:
         blk0: list[int] = img[sb:blksz]
         _put(img, sb + 4, crc32c_raw(0xFFFFFFFF, blk0, 0, len(blk0)), 4)
+
+
+def erofs_compress_node(n: MkNode, blksz: int, maxp: int, calg: str, level: int) -> None:
+    """Compress the in-memory data of a file into n.cdata / n.cext_*."""
+    _compress_file(n, blksz, maxp, calg, level)
+
+
+def erofs_build(root: MkNode, opt: MkOptions) -> list[int]:
+    """Build an image from the tree under `root` (a directory) and return its
+    bytes. Raises ValueError for unsupported input. Everything is held in memory;
+    use `erofs.files.erofs_file_pack` for big folders."""
+    if root.kind != "dir":
+        raise ValueError("erofs: the root must be a directory")
+    calg: str = erofs_check_options(opt)
+    clevel: int = erofs_level(calg, opt.level)
+    blksz: int = 1 << opt.blkbits
+    order: list[MkNode] = erofs_collect(root)
+    pos: int = 1152
+    if calg == "deflate":
+        pos = 1152 + 8
+    sizes: list[int] = []
+    for nd2 in order:
+        size: int = erofs_node_size(nd2, blksz)
+        sizes.append(size)
+        nd2.cblocks = 0
+        use_z: bool = False
+        if calg != "" and nd2.kind == "file" and size >= 2 * blksz:
+            _compress_file(nd2, blksz, opt.max_pcluster, calg, clevel)
+            if nd2.cblocks > 0 and nd2.cblocks < (size + blksz - 1) // blksz:
+                use_z = True
+            else:
+                nd2.cblocks = 0
+                nd2.cdata = []
+        pos = erofs_place(nd2, pos, opt, size, use_z)
+    meta_end: int = (pos + 31) // 32 * 32
+    data_blk: int = (meta_end + blksz - 1) // blksz
+    nxt: int = data_blk
+    for nd3 in order:
+        nd3.nid = nd3.meta_off // 32
+        nd3.first_blk = nxt
+        nxt += nd3.nblocks
+    total_blocks: int = nxt
+    img: list[int] = [0] * (total_blocks * blksz)
+    i: int = 0
+    while i < len(order):
+        nd4: MkNode = order[i]
+        size2: int = sizes[i]
+        i += 1
+        doff: int = erofs_put_inode(img, nd4, size2, calg, blksz)
+        if nd4.layout == 1 or nd4.layout == 3:
+            _putb(img, nd4.first_blk * blksz, nd4.cdata)
+            continue
+        body: list[int] = []
+        if nd4.kind == "dir":
+            body = _dir_bytes(nd4, blksz)
+        elif nd4.kind == "file" or nd4.kind == "symlink":
+            body = nd4.data
+        bs: int = nd4.first_blk * blksz
+        if nd4.layout == 2:
+            split: int = size2 // blksz * blksz
+            _putb(img, bs, body[0:split])
+            _putb(img, doff, body[split:size2])
+        else:
+            _putb(img, bs, body)
+    erofs_super(img, opt, calg, root.nid, len(order), total_blocks, 0)
     return img

@@ -1,0 +1,700 @@
+"""Raw DEFLATE (RFC 1951) encoder for EROFS compressed extents.
+
+`deflate_compress(data, level)` returns a whole raw deflate stream (levels 1..9,
+the hash chain depth and lazy matching follow zlib). `deflate_fit` is what the
+image writer uses: it takes as much of `src[start:cap_end]` as one stream of at
+most `limit` bytes can hold (an EROFS pcluster of one block) and reports how
+much input it covered. Every stream is one final block, fixed or dynamic
+Huffman whichever is smaller, with complete prefix codes (zlib accepts them).
+No dependency; written from RFC 1951, see LICENSE-UPSTREAM.
+"""
+
+LEN_BASE: list[int] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+LEN_EXTRA: list[int] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+DIST_BASE: list[int] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+DIST_EXTRA: list[int] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+CL_ORDER: list[int] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+_len_sym: list[int] = []
+_dist_sym: list[int] = []
+_fixed_llens: list[int] = []
+
+
+def _init() -> None:
+    if len(_len_sym) > 0:
+        return
+    l: int = 0
+    s: int = 0
+    while l < 259:
+        while s < 28 and LEN_BASE[s + 1] <= l:
+            s += 1
+        _len_sym.append(s)
+        l += 1
+    k: int = 0
+    while k < 512:
+        _dist_sym.append(0)
+        k += 1
+    d: int = 1
+    ds: int = 0
+    while d <= 32768:
+        while ds < 29 and DIST_BASE[ds + 1] <= d:
+            ds += 1
+        if d <= 256:
+            _dist_sym[d - 1] = ds
+        elif ((d - 1) & 127) == 0:
+            _dist_sym[256 + ((d - 1) >> 7)] = ds
+        d += 1
+    f: int = 0
+    while f < 288:
+        if f < 144:
+            _fixed_llens.append(8)
+        elif f < 256:
+            _fixed_llens.append(9)
+        elif f < 280:
+            _fixed_llens.append(7)
+        else:
+            _fixed_llens.append(8)
+        f += 1
+
+
+def _dsym(d: int) -> int:
+    if d <= 256:
+        return _dist_sym[d - 1]
+    return _dist_sym[256 + ((d - 1) >> 7)]
+
+
+# ------------------------------------------------------------------ LZ77
+
+class _Toks:
+    tl: list[int]
+    tv: list[int]
+    te: list[int]
+    n: int
+
+    def __init__(self) -> None:
+        self.tl = []
+        self.tv = []
+        self.te = []
+        self.n = 0
+
+
+def _hash3(src: list[int], p: int, hmask: int) -> int:
+    v: int = src[p] | (src[p + 1] << 8) | (src[p + 2] << 16)
+    return ((v * 2654435761) >> 12) & hmask
+
+
+def _find(src: list[int], start: int, n: int, i: int, head: list[int], prev: list[int], hmask: int, maxchain: int, nice: int, good: int, prevlen: int, res: list[int]) -> None:
+    """Insert position `i` into the chains and look for a match longer than
+    `prevlen`; res[0] = its length (0 when none), res[1] = its distance."""
+    h: int = _hash3(src, start + i, hmask)
+    cand: int = head[h]
+    prev[i] = cand
+    head[h] = i
+    res[0] = 0
+    res[1] = 0
+    best: int = prevlen
+    maxl: int = n - i
+    if maxl > 258:
+        maxl = 258
+    if best >= maxl:
+        return
+    cnt: int = maxchain
+    if prevlen >= good:
+        cnt = cnt >> 2
+    b: int = start + i
+    while cand >= 0 and cnt > 0:
+        d: int = i - cand
+        if d > 32768:
+            break
+        a: int = start + cand
+        if src[a + best] == src[b + best] and src[a] == src[b]:
+            l: int = 0
+            while l < maxl and src[a + l] == src[b + l]:
+                l += 1
+            if l > best:
+                best = l
+                res[0] = l
+                res[1] = d
+                if l >= nice or l >= maxl:
+                    break
+        cand = prev[cand]
+        cnt -= 1
+    if res[0] == 3 and res[1] > 4096:
+        res[0] = 0
+
+
+def _parse(src: list[int], start: int, wend: int, level: int, tk: _Toks) -> None:
+    """Split `src[start:wend]` into literal and match tokens."""
+    n: int = wend - start
+    tk.tl = []
+    tk.tv = []
+    tk.te = []
+    good: int = 4
+    lazy: int = 4
+    nice: int = 8
+    chain: int = 4
+    if level == 2:
+        lazy = 5
+        nice = 16
+        chain = 8
+    elif level == 3:
+        lazy = 6
+        nice = 32
+        chain = 32
+    elif level == 4:
+        lazy = 4
+        nice = 16
+        chain = 16
+    elif level == 5:
+        good = 8
+        lazy = 16
+        nice = 32
+        chain = 32
+    elif level == 6:
+        good = 8
+        lazy = 16
+        nice = 128
+        chain = 128
+    elif level == 7:
+        good = 8
+        lazy = 32
+        nice = 128
+        chain = 256
+    elif level == 8:
+        good = 32
+        lazy = 128
+        nice = 258
+        chain = 1024
+    elif level >= 9:
+        good = 32
+        lazy = 258
+        nice = 258
+        chain = 4096
+    use_lazy: bool = level >= 4
+    hbits: int = 10
+    while (1 << hbits) < n and hbits < 15:
+        hbits += 1
+    hmask: int = (1 << hbits) - 1
+    head: list[int] = [-1] * (1 << hbits)
+    prev: list[int] = [-1] * (n + 1)
+    res: list[int] = [0, 0]
+    last: int = n - 3
+    i: int = 0
+    ins: int = 0
+    while i < n:
+        if i > last:
+            tk.tl.append(0)
+            tk.tv.append(src[start + i])
+            i += 1
+            tk.te.append(i)
+            continue
+        _find(src, start, n, i, head, prev, hmask, chain, nice, good, 2, res)
+        ins = i + 1
+        cl: int = res[0]
+        cd: int = res[1]
+        if cl == 0:
+            tk.tl.append(0)
+            tk.tv.append(src[start + i])
+            i += 1
+            tk.te.append(i)
+            continue
+        if use_lazy:
+            while cl < lazy and cl < nice and i + 1 <= last:
+                _find(src, start, n, i + 1, head, prev, hmask, chain, nice, good, cl, res)
+                ins = i + 2
+                if res[0] > cl:
+                    tk.tl.append(0)
+                    tk.tv.append(src[start + i])
+                    i += 1
+                    tk.te.append(i)
+                    cl = res[0]
+                    cd = res[1]
+                else:
+                    break
+        tk.tl.append(cl)
+        tk.tv.append(cd)
+        i += cl
+        tk.te.append(i)
+        # chains of the positions inside the match
+        if use_lazy or cl <= lazy:
+            while ins < i and ins <= last:
+                hh: int = _hash3(src, start + ins, hmask)
+                prev[ins] = head[hh]
+                head[hh] = ins
+                ins += 1
+    tk.n = len(tk.tl)
+
+
+# ---------------------------------------------------------------- Huffman
+
+def _huff_lengths(freq: list[int], n: int, maxbits: int, lens: list[int]) -> None:
+    """Code lengths (at most `maxbits`) of an optimal prefix code for `freq`;
+    unused symbols get 0. One used symbol gets length 1."""
+    keys: list[int] = []
+    s: int = 0
+    while s < n:
+        lens[s] = 0
+        if freq[s] > 0:
+            keys.append(freq[s] * 1024 + s)
+        s += 1
+    m: int = len(keys)
+    if m == 0:
+        return
+    if m == 1:
+        lens[keys[0] & 1023] = 1
+        return
+    keys.sort()
+    nf: list[int] = []
+    sym: list[int] = []
+    for kv in keys:
+        nf.append(kv >> 10)
+        sym.append(kv & 1023)
+    parent: list[int] = [0] * (2 * m)
+    # leaves are nodes 0..m-1; internal nodes m..2m-2
+    i1: int = 0
+    i2: int = m
+    nxt: int = m
+    while nxt < 2 * m - 1:
+        pick: list[int] = [0, 0]
+        pi: int = 0
+        while pi < 2:
+            use_leaf: bool = False
+            if i1 < m and (i2 >= nxt or nf[i1] <= nf[i2]):
+                use_leaf = True
+            if use_leaf:
+                pick[pi] = i1
+                i1 += 1
+            else:
+                pick[pi] = i2
+                i2 += 1
+            pi += 1
+        nf.append(nf[pick[0]] + nf[pick[1]])
+        parent[pick[0]] = nxt
+        parent[pick[1]] = nxt
+        nxt += 1
+    depth: list[int] = [0] * (2 * m)
+    nd: int = 2 * m - 3
+    while nd >= 0:
+        depth[nd] = depth[parent[nd]] + 1
+        nd -= 1
+    k: int = 0
+    over: bool = False
+    while k < m:
+        dl: int = depth[k]
+        if dl > maxbits:
+            dl = maxbits
+            over = True
+        lens[sym[k]] = dl
+        k += 1
+    if over:
+        full: int = 1 << maxbits
+        kraft: int = 0
+        for sv in sym:
+            kraft += 1 << (maxbits - lens[sv])
+        while kraft > full:
+            pick2: int = -1
+            for sv2 in sym:
+                if lens[sv2] < maxbits and (pick2 < 0 or lens[sv2] > lens[pick2]):
+                    pick2 = sv2
+            kraft -= 1 << (maxbits - lens[pick2] - 1)
+            lens[pick2] += 1
+        while kraft < full:
+            pick3: int = -1
+            for sv3 in sym:
+                if pick3 < 0 or lens[sv3] > lens[pick3]:
+                    pick3 = sv3
+            kraft += 1 << (maxbits - lens[pick3])
+            lens[pick3] -= 1
+
+
+def _rev(code: int, width: int) -> int:
+    r: int = 0
+    i: int = 0
+    while i < width:
+        r = (r << 1) | (code & 1)
+        code = code >> 1
+        i += 1
+    return r
+
+
+def _make_codes(lens: list[int], n: int, codes: list[int]) -> None:
+    """Canonical codes, already bit reversed for LSB first output."""
+    bl: list[int] = [0] * 17
+    s: int = 0
+    while s < n:
+        if lens[s] > 0:
+            bl[lens[s]] += 1
+        s += 1
+    nxt: list[int] = [0] * 17
+    code: int = 0
+    b: int = 1
+    while b <= 15:
+        code = (code + bl[b - 1]) << 1
+        nxt[b] = code
+        b += 1
+    s = 0
+    while s < n:
+        ln: int = lens[s]
+        if ln > 0:
+            codes[s] = _rev(nxt[ln], ln)
+            nxt[ln] += 1
+        else:
+            codes[s] = 0
+        s += 1
+
+
+class _Plan:
+    kind: int
+    bits: int
+    llens: list[int]
+    dlens: list[int]
+    clens: list[int]
+    hlit: int
+    hdist: int
+    hclen: int
+    rsym: list[int]
+    rext: list[int]
+
+    def __init__(self) -> None:
+        self.kind = 1
+        self.bits = 0
+        self.llens = []
+        self.dlens = []
+        self.clens = []
+        self.hlit = 257
+        self.hdist = 1
+        self.hclen = 4
+        self.rsym = []
+        self.rext = []
+
+
+def _plan(tk: _Toks, k: int) -> _Plan:
+    """Cost and code tables for the first `k` tokens as one final block."""
+    lf: list[int] = [0] * 288
+    df: list[int] = [0] * 30
+    extra: int = 0
+    i: int = 0
+    while i < k:
+        l: int = tk.tl[i]
+        if l == 0:
+            lf[tk.tv[i]] += 1
+        else:
+            ls: int = _len_sym[l]
+            lf[257 + ls] += 1
+            extra += LEN_EXTRA[ls]
+            ds: int = _dsym(tk.tv[i])
+            df[ds] += 1
+            extra += DIST_EXTRA[ds]
+        i += 1
+    lf[256] += 1
+    p: _Plan = _Plan()
+    # fixed Huffman cost
+    fbits: int = 3 + extra
+    s: int = 0
+    while s < 286:
+        if lf[s] > 0:
+            fbits += lf[s] * _fixed_llens[s]
+        s += 1
+    s = 0
+    while s < 30:
+        fbits += df[s] * 5
+        s += 1
+    # dynamic Huffman
+    used: int = 0
+    s = 0
+    while s < 286:
+        if lf[s] > 0:
+            used += 1
+        s += 1
+    if used < 2:
+        lf[0] += 1
+    dused: int = 0
+    s = 0
+    while s < 30:
+        if df[s] > 0:
+            dused += 1
+        s += 1
+    if dused == 0:
+        df[0] = 1
+    p.llens = [0] * 288
+    p.dlens = [0] * 30
+    _huff_lengths(lf, 286, 15, p.llens)
+    _huff_lengths(df, 30, 15, p.dlens)
+    hlit: int = 286
+    while hlit > 257 and p.llens[hlit - 1] == 0:
+        hlit -= 1
+    hdist: int = 30
+    while hdist > 1 and p.dlens[hdist - 1] == 0:
+        hdist -= 1
+    seq: list[int] = []
+    s = 0
+    while s < hlit:
+        seq.append(p.llens[s])
+        s += 1
+    s = 0
+    while s < hdist:
+        seq.append(p.dlens[s])
+        s += 1
+    cf: list[int] = [0] * 19
+    m: int = len(seq)
+    q: int = 0
+    cextra: int = 0
+    while q < m:
+        v: int = seq[q]
+        run: int = 1
+        while q + run < m and seq[q + run] == v:
+            run += 1
+        r: int = run
+        if v == 0:
+            while r >= 11:
+                take: int = r
+                if take > 138:
+                    take = 138
+                p.rsym.append(18)
+                p.rext.append(take - 11)
+                cf[18] += 1
+                cextra += 7
+                r -= take
+            if r >= 3:
+                p.rsym.append(17)
+                p.rext.append(r - 3)
+                cf[17] += 1
+                cextra += 3
+                r = 0
+            while r > 0:
+                p.rsym.append(0)
+                p.rext.append(0)
+                cf[0] += 1
+                r -= 1
+        else:
+            p.rsym.append(v)
+            p.rext.append(0)
+            cf[v] += 1
+            r -= 1
+            while r >= 3:
+                take2: int = r
+                if take2 > 6:
+                    take2 = 6
+                p.rsym.append(16)
+                p.rext.append(take2 - 3)
+                cf[16] += 1
+                cextra += 2
+                r -= take2
+            while r > 0:
+                p.rsym.append(v)
+                p.rext.append(0)
+                cf[v] += 1
+                r -= 1
+        q += run
+    cused: int = 0
+    s = 0
+    while s < 19:
+        if cf[s] > 0:
+            cused += 1
+        s += 1
+    if cused < 2:
+        if cf[0] == 0:
+            cf[0] = 1
+        else:
+            cf[1] = 1
+    p.clens = [0] * 19
+    _huff_lengths(cf, 19, 7, p.clens)
+    hclen: int = 19
+    while hclen > 4 and p.clens[CL_ORDER[hclen - 1]] == 0:
+        hclen -= 1
+    dbits: int = 3 + 14 + 3 * hclen + cextra + extra
+    s = 0
+    while s < 19:
+        dbits += cf[s] * p.clens[s]
+        s += 1
+    s = 0
+    while s < 286:
+        if lf[s] > 0:
+            dbits += lf[s] * p.llens[s]
+        s += 1
+    s = 0
+    while s < 30:
+        dbits += df[s] * p.dlens[s]
+        s += 1
+    p.hlit = hlit
+    p.hdist = hdist
+    p.hclen = hclen
+    if fbits <= dbits:
+        p.kind = 1
+        p.bits = fbits
+    else:
+        p.kind = 2
+        p.bits = dbits
+    return p
+
+
+def _emit(src: list[int], start: int, tk: _Toks, k: int, p: _Plan) -> list[int]:
+    out: list[int] = []
+    bb: int = 0
+    bc: int = 0
+    llens: list[int] = p.llens
+    dlens: list[int] = p.dlens
+    if p.kind == 1:
+        llens = _fixed_llens
+        dlens = [5] * 30
+    lcodes: list[int] = [0] * 288
+    dcodes: list[int] = [0] * 30
+    _make_codes(llens, 288, lcodes)
+    _make_codes(dlens, 30, dcodes)
+    if p.kind == 1:
+        bb = 3
+        bc = 3
+    else:
+        ccodes: list[int] = [0] * 19
+        _make_codes(p.clens, 19, ccodes)
+        bb = 5 | ((p.hlit - 257) << 3) | ((p.hdist - 1) << 8) | ((p.hclen - 4) << 13)
+        bc = 17
+        while bc >= 8:
+            out.append(bb & 255)
+            bb = bb >> 8
+            bc -= 8
+        ci: int = 0
+        while ci < p.hclen:
+            bb = bb | (p.clens[CL_ORDER[ci]] << bc)
+            bc += 3
+            while bc >= 8:
+                out.append(bb & 255)
+                bb = bb >> 8
+                bc -= 8
+            ci += 1
+        ri: int = 0
+        while ri < len(p.rsym):
+            rs: int = p.rsym[ri]
+            bb = bb | (ccodes[rs] << bc)
+            bc += p.clens[rs]
+            if rs == 16:
+                bb = bb | (p.rext[ri] << bc)
+                bc += 2
+            elif rs == 17:
+                bb = bb | (p.rext[ri] << bc)
+                bc += 3
+            elif rs == 18:
+                bb = bb | (p.rext[ri] << bc)
+                bc += 7
+            while bc >= 8:
+                out.append(bb & 255)
+                bb = bb >> 8
+                bc -= 8
+            ri += 1
+    i: int = 0
+    while i < k:
+        l: int = tk.tl[i]
+        if l == 0:
+            c: int = tk.tv[i]
+            bb = bb | (lcodes[c] << bc)
+            bc += llens[c]
+        else:
+            ls: int = _len_sym[l]
+            bb = bb | (lcodes[257 + ls] << bc)
+            bc += llens[257 + ls]
+            eb: int = LEN_EXTRA[ls]
+            if eb > 0:
+                bb = bb | ((l - LEN_BASE[ls]) << bc)
+                bc += eb
+            while bc >= 8:
+                out.append(bb & 255)
+                bb = bb >> 8
+                bc -= 8
+            d: int = tk.tv[i]
+            ds: int = _dsym(d)
+            bb = bb | (dcodes[ds] << bc)
+            bc += dlens[ds]
+            db: int = DIST_EXTRA[ds]
+            if db > 0:
+                bb = bb | ((d - DIST_BASE[ds]) << bc)
+                bc += db
+        while bc >= 8:
+            out.append(bb & 255)
+            bb = bb >> 8
+            bc -= 8
+        i += 1
+    bb = bb | (lcodes[256] << bc)
+    bc += llens[256]
+    while bc > 0:
+        out.append(bb & 255)
+        bb = bb >> 8
+        bc -= 8
+    return out
+
+
+# -------------------------------------------------------------------- API
+
+def deflate_fit(src: list[int], start: int, cap_end: int, limit: int, level: int, maxin: int, res: list[int]) -> list[int]:
+    """Compress a prefix of `src[start:cap_end]` (at most `maxin` bytes) into one
+    raw deflate stream of at most `limit` bytes. res[0] receives the input
+    bytes covered (0, with an empty result, when nothing fits). res[1] is a
+    window hint kept between calls on the same file (start with 0)."""
+    _init()
+    if level < 1 or level > 9:
+        raise ValueError("erofs: deflate level must be 1..9")
+    remaining: int = cap_end - start
+    if remaining > maxin:
+        remaining = maxin
+    res[0] = 0
+    if remaining <= 0:
+        return []
+    w: int = res[1]
+    if w <= 0:
+        w = limit * 3
+    if w > remaining:
+        w = remaining
+    tk: _Toks = _Toks()
+    tries: int = 0
+    plan: _Plan = _Plan()
+    while True:
+        _parse(src, start, start + w, level, tk)
+        plan = _plan(tk, tk.n)
+        size: int = (plan.bits + 7) // 8
+        if size <= limit:
+            if w < remaining and tries < 3 and size * 100 < limit * 88:
+                nw: int = w * limit // (size + 1) * 105 // 100
+                if nw <= w:
+                    nw = w + w // 8 + 1
+                if nw > remaining:
+                    nw = remaining
+                w = nw
+                tries += 1
+                continue
+            out: list[int] = _emit(src, start, tk, tk.n, plan)
+            res[0] = w
+            hint: int = w * limit // (size + 1)
+            if hint > maxin:
+                hint = maxin
+            res[1] = hint
+            return out
+        break
+    lo: int = 0
+    hi: int = tk.n
+    while hi - lo > 1:
+        mid: int = (lo + hi) // 2
+        pm: _Plan = _plan(tk, mid)
+        if (pm.bits + 7) // 8 <= limit:
+            lo = mid
+        else:
+            hi = mid
+    if lo == 0:
+        res[1] = 0
+        return []
+    pf: _Plan = _plan(tk, lo)
+    out2: list[int] = _emit(src, start, tk, lo, pf)
+    res[0] = tk.te[lo - 1]
+    res[1] = res[0] + res[0] // 8 + 64
+    return out2
+
+
+def deflate_compress(data: list[int], level: int = 6) -> list[int]:
+    """A whole raw deflate stream (one final block) of `data`."""
+    res: list[int] = [0, len(data)]
+    if len(data) == 0:
+        # one empty fixed block
+        return [3, 0]
+    big: int = len(data) * 2 + 1024
+    out: list[int] = deflate_fit(data, 0, len(data), big, level, len(data), res)
+    if res[0] != len(data):
+        raise ValueError("erofs: deflate did not cover the input")
+    return out

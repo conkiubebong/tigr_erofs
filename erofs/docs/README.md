@@ -44,3 +44,8 @@ partitions. Data are `list[int]` byte values; image files are read by ranges, ne
 | `erofs_open_file(path)` | open an image file by ranges |
 | `erofs_file_extract(image, dir)` | extract to `dir\rootfs` with an `erofs.txt` manifest (modes, owners, symlinks, devices, xattrs) |
 | `erofs_file_pack(dir, image, compress)` | build an image from that folder; new files in `rootfs` are added |
+## Files of any size
+
+`erofs.files`: `erofs_file_extract(src, outdir, jobs)`, `erofs_file_pack(srcdir, dst, compress, level, jobs)` (`compress` is empty or `lz4hc`) and `erofs_file_verify(image, srcdir, jobs)`. With `jobs > 1` the work runs in child processes: `main` must call `erofs_worker(args)` first and return if it gives `True`.
+
+LZ4 output now follows the end-of-block rules that real decoders require.

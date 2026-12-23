@@ -1,0 +1,207 @@
+"""Round trip, ratio and speed of every compressor on a real folder (Windows).
+
+Reads `work\bench.cfg` (line `src=FOLDER`), packs the folder with each
+compression setting, reads every image back and compares all files with the
+source, then runs the on-disk cycle (image file -> erofs_file_extract -> compare)
+for a few settings. Prints one table row per setting.
+
+Build:  daomai build tests\bench_real.tg --path . --path <tigr_fs> --path <tigr_win32> --target=windows -o work\bench.exe
+"""
+
+import tigrfs_windows as fs
+import time
+from erofs import ErofsImage, ErofsInode, erofs_open, erofs_inode, erofs_lookup, erofs_read_all, erofs_inode_alg
+from erofs.mkfs import MkNode, MkOptions, mk_dir, mk_file, mk_add, erofs_build
+from erofs.files import erofs_file_extract, erofs_file_pack, erofs_open_file
+
+
+def scan(root: str, prefix: str, found: list[str]) -> None:
+    here: str = root
+    if prefix != "":
+        here = fs.path_join(root, prefix.replace("/", "\\"))
+    for d in fs.read_dir(here):
+        rel: str = d.name
+        if prefix != "":
+            rel = prefix + "/" + d.name
+        if d.is_dir():
+            scan(root, rel, found)
+        else:
+            found.append(rel)
+
+
+def base_name(p: str) -> str:
+    i: int = p.rfind("/")
+    if i < 0:
+        return p
+    return p[i + 1:len(p)]
+
+
+def dir_name(p: str) -> str:
+    i: int = p.rfind("/")
+    if i < 0:
+        return ""
+    return p[0:i]
+
+
+def tree_of(paths: list[str], datas: list[list[int]]) -> MkNode:
+    top: MkNode = mk_dir("")
+    dirs: dict[str, MkNode] = {}
+    dirs[""] = top
+    k: int = 0
+    while k < len(paths):
+        parts: list[str] = paths[k].split("/")
+        cur: str = ""
+        j: int = 0
+        while j < len(parts) - 1:
+            nxt: str = parts[j]
+            if cur != "":
+                nxt = cur + "/" + parts[j]
+            if nxt not in dirs:
+                nd: MkNode = mk_dir(parts[j])
+                mk_add(dirs[cur], nd)
+                dirs[nxt] = nd
+            cur = nxt
+            j += 1
+        mk_add(dirs[cur], mk_file(parts[len(parts) - 1], datas[k]))
+        k += 1
+    return top
+
+
+def ms_now() -> int:
+    return int(time.time() * 1000.0)
+
+
+def mbps(nbytes: int, ms: int) -> str:
+    if ms < 1:
+        ms = 1
+    v: int = nbytes * 100000 // (ms * 1048576)
+    frac: int = v % 100
+    fs2: str = str(frac)
+    if frac < 10:
+        fs2 = "0" + fs2
+    return str(v // 100) + "." + fs2
+
+
+def pct(a: int, b: int) -> str:
+    v: int = a * 1000 // b
+    return str(v // 10) + "." + str(v % 10) + "%"
+
+
+def pad(s: str, n: int) -> str:
+    while len(s) < n:
+        s = " " + s
+    return s
+
+
+cfg: str = fs.read_text("work\\bench.cfg")
+src: str = ""
+for line in cfg.split("\n"):
+    ln: str = line.strip()
+    if ln[0:4] == "src=":
+        src = ln[4:len(ln)]
+paths: list[str] = []
+scan(src, "", paths)
+paths.sort()
+datas: list[list[int]] = []
+total: int = 0
+for p in paths:
+    body: list[int] = fs.read_file(fs.path_join(src, p.replace("/", "\\")))
+    datas.append(body)
+    total += len(body)
+print("source: " + str(len(paths)) + " files, " + str(total) + " bytes")
+
+names: list[str] = ["none", "lz4"]
+levels: list[int] = [0, 0]
+lv: int = 1
+while lv <= 12:
+    names.append("lz4hc")
+    levels.append(lv)
+    lv += 1
+lv = 1
+while lv <= 9:
+    names.append("deflate")
+    levels.append(lv)
+    lv += 1
+print(pad("setting", 11) + pad("image", 11) + pad("ratio", 8) + pad("pack MB/s", 11) + pad("read MB/s", 11) + "  verified")
+plain_size: int = 0
+failed: int = 0
+c: int = 0
+disk_cycle: list[int] = [1, 2, 10, 13, 14, 19, 22]
+while c < len(names):
+    opt: MkOptions = MkOptions()
+    opt.build_time = 1700000000
+    opt.compress = names[c]
+    opt.level = levels[c]
+    top: MkNode = tree_of(paths, datas)
+    t0: int = ms_now()
+    img: list[int] = erofs_build(top, opt)
+    t1: int = ms_now()
+    if c == 0:
+        plain_size = len(img)
+    e: ErofsImage = erofs_open(img)
+    got: list[list[int]] = []
+    k: int = 0
+    while k < len(paths):
+        nid: int = erofs_lookup(e, paths[k])
+        ino: ErofsInode = erofs_inode(e, nid)
+        got.append(erofs_read_all(e, ino))
+        k += 1
+    t2: int = ms_now()
+    same: bool = True
+    k = 0
+    while k < len(paths):
+        if got[k] != datas[k]:
+            same = False
+            print("MISMATCH " + paths[k])
+        k += 1
+    label: str = names[c]
+    if levels[c] > 0:
+        label = label + "-" + str(levels[c])
+    verdict: str = "ok"
+    if not same or not e.checksum_ok:
+        verdict = "FAILED"
+        failed += 1
+    if c > 0 and len(img) >= plain_size:
+        verdict = verdict + " (not smaller)"
+        failed += 1
+    print(pad(label, 11) + pad(str(len(img)), 11) + pad(pct(len(img), plain_size), 8) + pad(mbps(total, t1 - t0), 11) + pad(mbps(total, t2 - t1), 11) + "  " + verdict)
+    # on-disk cycle: write the image, extract it with the reader, compare with the source
+    do_disk: bool = False
+    for dc in disk_cycle:
+        if dc == c:
+            do_disk = True
+    if do_disk:
+        imgpath: str = "work\\bench_image.erofs"
+        outdir: str = "work\\bench_out"
+        if fs.exists(outdir):
+            fs.remove_all(outdir)
+        fs.write_file(imgpath, img)
+        erofs_file_extract(imgpath, outdir)
+        ok2: bool = True
+        k = 0
+        while k < len(paths):
+            dp: str = fs.path_join(fs.path_join(outdir, "rootfs"), paths[k].replace("/", "\\"))
+            if not fs.is_file(dp):
+                ok2 = False
+            else:
+                back: list[int] = fs.read_file(dp)
+                if back != datas[k]:
+                    ok2 = False
+            k += 1
+        # repack from the folder: the manifest keeps the algorithm
+        img2path: str = "work\\bench_image2.erofs"
+        erofs_file_pack(outdir, img2path, "", levels[c])
+        e2: ErofsImage = erofs_open_file(img2path)
+        again: list[int] = erofs_read_all(e2, erofs_inode(e2, erofs_lookup(e2, paths[0])))
+        ok3: bool = again == datas[0]
+        alg2: str = erofs_inode_alg(e2, erofs_inode(e2, erofs_lookup(e2, paths[len(paths) - 1])))
+        print("             disk cycle (extract == source): " + str(ok2) + ", repack keeps the algorithm: '" + alg2 + "' first file ok " + str(ok3) + ", repacked size " + str(fs.file_size(img2path)))
+        if not ok2 or not ok3:
+            failed += 1
+        fs.remove_all(outdir)
+        fs.remove_file(imgpath)
+        fs.remove_file(img2path)
+    c += 1
+print("failures: " + str(failed))
+if failed > 0:
+    raise ValueError("bench found problems")

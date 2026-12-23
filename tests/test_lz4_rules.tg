@@ -1,0 +1,88 @@
+"""Every block the encoders make must obey the LZ4 end of block rules that strict decoders
+(liblz4, the Linux kernel) enforce: the last sequence is literals only, at least 5 of them
+when there was a match, and the last match starts 12 bytes or more before the end."""
+from erofs.mkfs import lz4_block_compress_fit
+from erofs.lz4hc import lz4hc_fit
+
+
+def strict(block: list[int], n: int) -> str:
+    i: int = 0
+    out: int = 0
+    last_start: int = -1
+    while True:
+        tok: int = block[i]
+        i += 1
+        lit: int = tok >> 4
+        if lit == 15:
+            while True:
+                b: int = block[i]
+                i += 1
+                lit += b
+                if b != 255:
+                    break
+        i += lit
+        out += lit
+        if i == len(block):
+            break
+        dist: int = block[i] | (block[i + 1] << 8)
+        i += 2
+        ml: int = tok & 15
+        if ml == 15:
+            while True:
+                b2: int = block[i]
+                i += 1
+                ml += b2
+                if b2 != 255:
+                    break
+        if dist < 1 or dist > out:
+            return "bad distance"
+        last_start = out
+        out += ml + 4
+    if out != n:
+        return "decodes " + str(out) + " bytes, not " + str(n)
+    if last_start >= 0 and lit < 5:
+        return "only " + str(lit) + " last literals"
+    if last_start >= 0 and n - last_start < 12:
+        return "last match " + str(n - last_start) + " bytes before the end"
+    return ""
+
+
+def main() -> None:
+    words: list[str] = ["android", "system", "erofs ", "lib64/", "\n", "0123456789", "ab", "zzzzzzzz"]
+    data: list[int] = []
+    s: int = 11
+    while len(data) < 40000:
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        if (s >> 4) % 3 == 0:
+            data.append((s >> 16) & 255)
+        else:
+            for ch in words[(s >> 8) % len(words)]:
+                data.append(ord(ch))
+    checked: int = 0
+    bad: int = 0
+    res: list[int] = [0]
+    hres: list[int] = [0, 0]
+    limit: int = 20
+    while limit < 900:
+        start: int = (limit * 37) % 5000
+        a: list[int] = lz4_block_compress_fit(data, start, start + 6000, limit, res)
+        why: str = strict(a, res[0])
+        if why != "" or len(a) > limit:
+            bad += 1
+            print("lz4 limit " + str(limit) + ": " + why)
+        for level in [3, 9, 11]:
+            hres = [0, 0]
+            b: list[int] = lz4hc_fit(data, start, start + 6000, limit, level, 6000, hres)
+            why2: str = strict(b, hres[0])
+            if why2 != "" or len(b) > limit:
+                bad += 1
+                print("lz4hc " + str(level) + " limit " + str(limit) + ": " + why2)
+            checked += 1
+        checked += 1
+        limit += 3
+    print(str(checked - bad) + " passed, " + str(bad) + " failed")
+    if bad > 0:
+        raise ValueError("tests failed")
+
+
+main()

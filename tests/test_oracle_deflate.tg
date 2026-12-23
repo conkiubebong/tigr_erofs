@@ -1,0 +1,64 @@
+"""Cross-check with an independent DEFLATE implementation (tigr_deflate, needs
+tigr_bytesutil too): our encoder must be read by its decoder and the other way
+round. Run with --path for tigr_deflate and tigr_bytesutil (see run_tests.ps1)."""
+
+from deflate import inflate_all
+from deflate.deflate_encoder import deflate_level
+from erofs import inflate_raw
+from erofs.zdeflate import deflate_compress
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def gen(n: int, seed: int, kind: int) -> list[int]:
+    out: list[int] = []
+    s: int = seed
+    words: list[str] = ["android", "system", "vendor", "erofs ", "lib64/", "framework", "\n", "selinux", "0123456789"]
+    while len(out) < n:
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        if kind == 0:
+            w: str = words[(s >> 8) % len(words)]
+            for ch in w:
+                out.append(ord(ch))
+        elif kind == 1:
+            out.append((s >> 15) & 255)
+        elif kind == 2:
+            out.append(7)
+        else:
+            out.append((s >> 9) & 3)
+    return out[0:n]
+
+
+sizes: list[int] = [1, 2, 3, 5, 100, 4096, 5000, 33000, 70000]
+for kind in range(4):
+    for n in sizes:
+        d: list[int] = gen(n, n + kind, kind)
+        for lv in [1, 3, 6, 9]:
+            ours: list[int] = deflate_compress(d, lv)
+            their: list[int] = inflate_all(ours, n)
+            t.ok(their == d, "tigr_deflate reads our stream: kind " + str(kind) + " size " + str(n) + " level " + str(lv))
+        for lv2 in [0, 1, 6, 9]:
+            theirs: list[int] = deflate_level(d, lv2)
+            mine: list[int] = inflate_raw(theirs, 0, len(theirs), n)
+            t.ok(mine == d, "we read tigr_deflate: kind " + str(kind) + " size " + str(n) + " level " + str(lv2))
+
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

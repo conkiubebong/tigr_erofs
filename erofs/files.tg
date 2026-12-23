@@ -1,26 +1,43 @@
-"""Read EROFS images straight from a file, extract them into a folder and build
-an image from a folder (Windows build: uses `tigrfs_windows`).
+"""Read EROFS images straight from a file, extract them into a folder, build an image from a
+folder and check the result (Windows build: uses `tigrfs_windows` and `tigr_win32`).
 
-An image is never loaded whole: `FileReader` fetches ranges (a 256 KiB window
-for small reads, direct reads for big ones), so images of hundreds of MB or GB
-can be listed and extracted with little memory.
+Nothing is loaded whole: images and files are processed in windows, so partitions of several
+GB can be extracted and built with little memory. With `jobs` > 1 the work is shared by that
+many processes of the running program; such a program must start with
+
+    if erofs_worker(args):      # args = the command line without the program name
+        return
 
 `erofs_file_extract(image, outdir)` writes
     outdir/rootfs/...      directories and regular files
     outdir/erofs.txt       the manifest: image settings, one line per node
-                           (kind, mode, owner, time, device, path, link target)
-                           and one line per extended attribute (SELinux labels)
-Symlinks, device nodes, fifos and sockets live only in the manifest, as they
-cannot be created as files on Windows; so do entries whose names Windows
-cannot hold (marked `#skipped`). `erofs_file_pack(outdir, image)` builds an
-image again from that folder; files added to `rootfs` are included with mode
-0644 (directories 0755).
+                           (kind, mode, owner, time, device, path, link target),
+                           one line per extended attribute (SELinux labels) and one
+                           `d` line for every path stored under another name on disk
+Symlinks, device nodes, fifos, sockets and further names of hard linked files live only in
+the manifest. Names Windows cannot hold, or that differ only by letter case, get another
+name on disk; the image built from the folder has the original names again.
+`erofs_file_pack(outdir, image)` builds an image from that folder; files added to `rootfs`
+are included with mode 0644 (directories 0755). `erofs_file_verify(image, outdir)` compares
+an image with a folder.
 """
 
+import mem
 import tigrfs_windows as fs
+from win32.file import File, open_read, create, FILE_BEGIN
+from win32.process import spawn, Child, get_env, set_env, unset_env, CREATE_NO_WINDOW
+from win32.path import module_path
 from erofs import Reader, ErofsImage, ErofsInode, ErofsNode, ErofsXattr
-from erofs import erofs_open_reader, erofs_walk, erofs_inode, erofs_read, erofs_xattrs, erofs_summary, utf8_decode, utf8_encode
-from erofs.mkfs import MkNode, MkOptions, mk_dir, mk_file, mk_symlink, mk_special, mk_add, mk_xattr, erofs_build
+from erofs import erofs_open_reader, erofs_walk, erofs_inode, erofs_inode_alg, erofs_read, erofs_xattrs, utf8_encode
+from erofs.mkfs import MkNode, MkOptions, mk_dir, mk_file, mk_symlink, mk_special, mk_add, mk_xattr, mk_hardlink
+from erofs.mkfs import erofs_check_options, erofs_level, erofs_collect, erofs_node_size, erofs_place, erofs_put_inode, erofs_dir_data, erofs_super
+from erofs.lz4hc import lz4hc_fit
+from erofs.mkfs import lz4_block_compress_fit
+from erofs.zdeflate import deflate_fit
+
+CHUNK: int = 4194304
+MAXIN: int = 1048576            # most input one pcluster covers (256 blocks)
+GUARD: str = "EROFS_WORKER"
 
 
 class FileReader(Reader):
@@ -65,12 +82,14 @@ def erofs_open_file(path: str) -> ErofsImage:
     return erofs_open_reader(FileReader(path))
 
 
+# ------------------------------------------------------------------ names
+
 def _hex(b: list[int]) -> str:
     digits: str = "0123456789abcdef"
-    s: str = ""
+    parts: list[str] = []
     for v in b:
-        s += digits[v >> 4] + digits[v & 15]
-    return s
+        parts.append(digits[v >> 4] + digits[v & 15])
+    return "".join(parts)
 
 
 def _unhex(s: str) -> list[int]:
@@ -94,99 +113,23 @@ def _reserved(part: str) -> bool:
     return False
 
 
-def _disk_safe(path: str) -> bool:
-    """True when every part of `path` can be a Windows file name."""
-    if len(path) == 0:
-        return False
-    for part in path.split("/"):
-        if part == "" or part == "." or part == "..":
-            return False
-        last: str = part[len(part) - 1]
-        if last == " " or last == ".":
-            return False
-        if _reserved(part):
-            return False
-        for ch in part:
-            c: int = ord(ch)
-            if c < 32 or ch == "<" or ch == ">" or ch == ":" or ch == "\"" or ch == "|" or ch == "?" or ch == "*" or ch == "\\":
-                return False
-    return True
+def _disk_name(name: str) -> str:
+    """A Windows file name for `name`, the same when it already is one."""
+    out: str = ""
+    for ch in name:
+        if ord(ch) < 32 or "<>:\"|?*\\".find(ch) >= 0:
+            out += "_"
+        else:
+            out += ch
+    if out.endswith(" ") or out.endswith("."):
+        out += "_"
+    if _reserved(out):
+        out = "_" + out
+    return out
 
 
 def _text_safe(s: str) -> bool:
-    for ch in s:
-        if ch == "\t" or ch == "\n" or ch == "\r":
-            return False
-    return True
-
-
-def _disk(root: str, rel: str) -> str:
-    return fs.path_join(root, rel.replace("/", "\\"))
-
-
-def erofs_file_extract(src: str, outdir: str) -> int:
-    """Extract image file `src` into folder `outdir`. Returns the number of
-    nodes (root included). Raises ValueError for a bad image."""
-    img: ErofsImage = erofs_open_file(src)
-    root: str = fs.path_join(outdir, "rootfs")
-    fs.create_dir_all(root)
-    nodes: list[ErofsNode] = erofs_walk(img)
-    m: str = "erofs=1\nblkbits=" + str(img.blkbits) + "\nbuild_time=" + str(img.build_time) + "\nvolume_name=" + img.volume_name + "\nuuid=" + _hex(img.uuid) + "\n"
-    xl: str = ""
-    chunk: int = 4194304
-    for nd in nodes:
-        p: str = nd.path
-        label: str = p
-        if label == "":
-            label = "."
-        skip: bool = False
-        if p != "" and not _disk_safe(p):
-            skip = True
-        if not _text_safe(label) or not _text_safe(nd.target):
-            skip = True
-        prefix: str = "n\t"
-        if skip:
-            prefix = "#skipped\t"
-        m += prefix + nd.kind + "\t" + str(nd.mode) + "\t" + str(nd.uid) + "\t" + str(nd.gid) + "\t" + str(nd.mtime) + "\t" + str(nd.rdev) + "\t" + label + "\t" + nd.target + "\n"
-        if skip:
-            continue
-        ino: ErofsInode = erofs_inode(img, nd.nid)
-        if p != "":
-            dst: str = _disk(root, p)
-            if nd.kind == "dir":
-                fs.create_dir_all(dst)
-            elif nd.kind == "file":
-                fs.create_dir_all(fs.path_dir(dst))
-                off: int = 0
-                if nd.size <= chunk:
-                    fs.write_file(dst, erofs_read(img, ino, 0, nd.size))
-                else:
-                    fs.write_file(dst, [])
-                    while off < nd.size:
-                        n: int = chunk
-                        if off + n > nd.size:
-                            n = nd.size - off
-                        fs.write_range(dst, off, erofs_read(img, ino, off, n))
-                        off += n
-        if ino.xcount > 0:
-            for x in erofs_xattrs(img, ino):
-                xl += "x\t" + label + "\t" + x.name + "\t" + _hex(x.value) + "\n"
-    fs.write_text(fs.path_join(outdir, "erofs.txt"), m + xl)
-    return len(nodes)
-
-
-def _scan(root: str, prefix: str, found: list[str], kinds: list[str]) -> None:
-    for d in fs.read_dir(fs.path_join(root, prefix.replace("/", "\\")) if prefix != "" else root):
-        rel: str = d.name
-        if prefix != "":
-            rel = prefix + "/" + d.name
-        if d.is_dir():
-            found.append(rel)
-            kinds.append("dir")
-            _scan(root, rel, found, kinds)
-        else:
-            found.append(rel)
-            kinds.append("file")
+    return s.find("\t") < 0 and s.find("\n") < 0 and s.find("\r") < 0
 
 
 def _dirname(p: str) -> str:
@@ -203,111 +146,718 @@ def _basename(p: str) -> str:
     return p[i + 1:len(p)]
 
 
-def erofs_file_pack(srcdir: str, dst: str, compress: str = "") -> int:
-    """Build image file `dst` from folder `srcdir` (made by `erofs_file_extract`).
-    `compress` is "" or "lz4". Returns the number of inodes. The whole image is
-    built in memory."""
-    mp: str = fs.path_join(srcdir, "erofs.txt")
-    if not fs.is_file(mp):
-        raise ValueError("erofs: erofs.txt not found in " + srcdir)
-    root: str = fs.path_join(srcdir, "rootfs")
-    opt: MkOptions = MkOptions()
-    opt.compress = compress
-    top: MkNode = mk_dir("")
-    by_path: dict[str, MkNode] = {}
-    by_path[""] = top
-    seen: dict[str, bool] = {}
-    lines: list[str] = fs.read_text(mp).split("\n")
-    xattr_lines: list[str] = []
-    for line in lines:
-        ln: str = line
-        if len(ln) > 0 and ln[len(ln) - 1] == "\r":
-            ln = ln[0:len(ln) - 1]
-        if ln[0:8] == "blkbits=":
-            opt.blkbits = int(ln[8:len(ln)])
+def _join(d: str, name: str) -> str:
+    if d == "":
+        return name
+    return d + "/" + name
+
+
+def _disk(root: str, rel: str) -> str:
+    if rel == "":
+        return root
+    return fs.path_join(root, rel.replace("/", "\\"))
+
+
+# ------------------------------------------------------------------ small file helpers
+
+def _open(path: str) -> File:
+    f: File = open_read(path)
+    if not f.valid:
+        raise ValueError("erofs: cannot open " + path)
+    return f
+
+
+def _create(path: str) -> File:
+    f: File = create(path)
+    if not f.valid:
+        raise ValueError("erofs: cannot create " + path)
+    return f
+
+
+def _write(f: File, data: list[int]) -> None:
+    if len(data) > 0 and not f.write(data):
+        raise ValueError("erofs: cannot write " + f.path)
+
+
+def _copy(src: File, dst: File, count: int, block: int) -> None:
+    """Append `count` bytes of `src` (from its current position) to `dst`."""
+    while count > 0:
+        want: int = count
+        if want > MAXIN:
+            want = MAXIN
+        got: int = src.read_block(block, want)
+        if got <= 0:
+            raise ValueError("erofs: " + src.path + " is shorter than expected")
+        if not dst.write_block(block, got):
+            raise ValueError("erofs: cannot write " + dst.path)
+        count -= got
+
+
+# ------------------------------------------------------------------ worker processes
+
+def _split(weights: list[int], jobs: int) -> list[int]:
+    """Start index of each of at most `jobs` contiguous groups of about equal weight."""
+    total: int = 0
+    for w in weights:
+        total += w
+    starts: list[int] = []
+    if len(weights) == 0:
+        return starts
+    share: int = total // jobs + 1
+    used: int = share
+    i: int = 0
+    while i < len(weights):
+        if used >= share and len(starts) < jobs:
+            starts.append(i)
+            used = 0
+        used += weights[i]
+        i += 1
+    return starts
+
+
+def _write_jobs(folder: str, head: str, lines: list[str], weights: list[int], jobs: int) -> list[str]:
+    starts: list[int] = _split(weights, jobs)
+    out: list[str] = []
+    k: int = 0
+    while k < len(starts):
+        stop: int = len(lines) if k + 1 >= len(starts) else starts[k + 1]
+        path: str = fs.path_join(folder, "job" + str(k))
+        fs.write_text(path + ".lst", head + "\n" + "\n".join(lines[starts[k]:stop]) + "\n")
+        out.append(path)
+        k += 1
+    return out
+
+
+def _run_jobs(kind: str, files: list[str], jobs: int) -> None:
+    if jobs <= 1 or len(files) <= 1:
+        for f in files:
+            _job(kind, f)
+        return
+    if get_env(GUARD) != "":
+        raise ValueError("erofs: a worker process cannot start workers (the program must call erofs_worker)")
+    exe: str = module_path()
+    set_env(GUARD, "1")
+    children: list[Child] = []
+    for f2 in files:
+        children.append(spawn(exe, ["erofs-worker", kind, f2], "", CREATE_NO_WINDOW))
+    unset_env(GUARD)
+    bad: str = ""
+    i: int = 0
+    while i < len(children):
+        c: Child = children[i]
+        while not c.wait(60000):
+            pass
+        if c.exit_code() != 0 or not fs.is_file(files[i] + ".done"):
+            why: str = "exit " + str(c.exit_code())
+            if fs.is_file(files[i] + ".err"):
+                why = fs.read_text(files[i] + ".err")
+            bad = why
+        c.close()
+        i += 1
+    if bad != "":
+        raise ValueError("erofs: a worker process failed: " + bad)
+
+
+def erofs_worker(args: list[str]) -> bool:
+    """Run one worker job when `args` asks for it; False for any other command line."""
+    if len(args) != 3 or args[0] != "erofs-worker":
+        return False
+    try:
+        _job(args[1], args[2])
+    except ValueError as e:
+        fs.write_text(args[2] + ".err", str(e))
+        raise ValueError(str(e))
+    return True
+
+
+def _job(kind: str, path: str) -> None:
+    lines: list[str] = fs.read_text(path + ".lst").split("\n")
+    if kind == "compress":
+        _compress_job(path, lines)
+    elif kind == "extract":
+        _extract_job(lines)
+    elif kind == "verify":
+        _verify_job(path, lines)
+    else:
+        raise ValueError("erofs: unknown worker job " + kind)
+    fs.write_text(path + ".done", "ok")
+
+
+# ------------------------------------------------------------------ extraction
+
+def erofs_file_extract(src: str, outdir: str, jobs: int = 1) -> int:
+    """Extract image file `src` into folder `outdir` with `jobs` processes. Returns the
+    number of nodes (root included). Raises ValueError for a bad image."""
+    img: ErofsImage = erofs_open_file(src)
+    root: str = fs.path_join(outdir, "rootfs")
+    fs.create_dir_all(root)
+    nodes: list[ErofsNode] = erofs_walk(img)
+    hdr: str = "erofs=1\nblkbits=" + str(img.blkbits) + "\nbuild_time=" + str(img.build_time) + "\nvolume_name=" + img.volume_name + "\nuuid=" + _hex(img.uuid) + "\n"
+    body: list[str] = []
+    dlines: list[str] = []
+    xl: list[str] = []
+    zalg: str = ""
+    diskof: dict[str, str] = {}
+    diskof[""] = ""
+    used: dict[str, bool] = {}
+    first: dict[int, str] = {}
+    lost: dict[str, bool] = {}
+    work: list[str] = []
+    weights: list[int] = []
+    for nd in nodes:
+        p: str = nd.path
+        label: str = p
+        if label == "":
+            label = "."
+        parent: str = _dirname(p)
+        if p != "" and (not _text_safe(label) or not _text_safe(nd.target) or parent in lost):
+            lost[p] = True
+            body.append("#skipped\t" + nd.kind + "\t" + str(nd.mode) + "\t" + str(nd.uid) + "\t" + str(nd.gid) + "\t" + str(nd.mtime) + "\t" + str(nd.rdev) + "\t" + label.replace("\t", " ").replace("\n", " "))
             continue
-        if ln[0:11] == "build_time=":
-            opt.build_time = int(ln[11:len(ln)])
+        rel: str = ""
+        if p != "":
+            want: str = _disk_name(_basename(p))
+            cand: str = want
+            k: int = 2
+            while (parent + "/" + cand.lower()) in used:
+                cand = want + "~" + str(k)
+                k += 1
+            used[parent + "/" + cand.lower()] = True
+            rel = _join(diskof[parent], cand)
+            diskof[p] = rel
+            if rel != p:
+                dlines.append("d\t" + p + "\t" + rel)
+        kind: str = nd.kind
+        target: str = nd.target
+        if kind != "dir" and nd.nlink > 1:
+            if nd.nid in first:
+                kind = "hardlink"
+                target = first[nd.nid]
+            else:
+                first[nd.nid] = p
+        body.append("n\t" + kind + "\t" + str(nd.mode) + "\t" + str(nd.uid) + "\t" + str(nd.gid) + "\t" + str(nd.mtime) + "\t" + str(nd.rdev) + "\t" + label + "\t" + target)
+        if kind == "hardlink":
             continue
-        if ln[0:12] == "volume_name=":
-            opt.volume_name = ln[12:len(ln)]
+        ino: ErofsInode = erofs_inode(img, nd.nid)
+        if p != "":
+            if kind == "dir":
+                fs.create_dir_all(_disk(root, rel))
+            elif kind == "file":
+                work.append(str(nd.nid) + "\t" + _disk(root, rel))
+                weights.append(nd.size + 4096)
+        if zalg == "" and kind == "file":
+            zalg = erofs_inode_alg(img, ino)
+        if ino.xcount > 0:
+            xs: list[ErofsXattr] = erofs_xattrs(img, ino)
+            for x in xs:
+                xl.append("x\t" + label + "\t" + x.name + "\t" + _hex(x.value))
+    if zalg == "lz4" or zalg == "deflate":
+        hdr += "compress=" + zalg + "\n"
+    tmp: str = fs.path_join(outdir, ".erofs-jobs")
+    fs.create_dir_all(tmp)
+    _run_jobs("extract", _write_jobs(tmp, src, work, weights, jobs), jobs)
+    fs.remove_all(tmp)
+    lines: list[str] = []
+    lines.extend(body)
+    lines.extend(dlines)
+    lines.extend(xl)
+    fs.write_text(fs.path_join(outdir, "erofs.txt"), hdr + "\n".join(lines) + "\n")
+    return len(nodes)
+
+
+def _extract_job(lines: list[str]) -> None:
+    img: ErofsImage = erofs_open_file(lines[0])
+    for line in lines[1:len(lines)]:
+        if line == "":
             continue
-        if ln[0:5] == "uuid=":
-            u: list[int] = _unhex(ln[5:len(ln)])
-            if len(u) == 16:
-                opt.uuid = u
-            continue
-        if ln[0:2] == "x\t":
-            xattr_lines.append(ln)
-            continue
-        if ln[0:2] != "n\t":
-            continue
-        f: list[str] = ln.split("\t")
-        if len(f) < 8:
-            raise ValueError("erofs: bad manifest line")
-        kind: str = f[1]
-        path: str = f[7]
-        target: str = ""
-        if len(f) > 8:
-            target = f[8]
-        md: int = int(f[2])
-        uid: int = int(f[3])
-        gid: int = int(f[4])
-        mt: int = int(f[5])
-        rdev: int = int(f[6])
-        if path == ".":
-            top.mode = md
-            top.uid = uid
-            top.gid = gid
-            top.mtime = mt
-            seen["."] = True
-            continue
-        nd: MkNode = MkNode()
-        if kind == "dir":
-            nd = mk_dir(_basename(path), md, uid, gid)
-        elif kind == "file":
-            disk: str = _disk(root, path)
-            if not fs.is_file(disk):
-                raise ValueError("erofs: file listed in erofs.txt is missing: " + path)
-            nd = mk_file(_basename(path), fs.read_file(disk), md, uid, gid)
-        elif kind == "symlink":
-            nd = mk_symlink(_basename(path), target, uid, gid)
-        else:
-            nd = mk_special(_basename(path), kind, rdev, md, uid, gid)
-        nd.mtime = mt
-        parent: str = _dirname(path)
-        if parent not in by_path:
-            raise ValueError("erofs: parent of " + path + " is not listed before it")
-        mk_add(by_path[parent], nd)
-        by_path[path] = nd
-        seen[path] = True
-    # files added to the folder afterwards
-    if fs.is_dir(root):
-        found: list[str] = []
-        kinds: list[str] = []
-        _scan(root, "", found, kinds)
-        k: int = 0
-        while k < len(found):
-            if found[k] not in seen:
-                par: str = _dirname(found[k])
-                if par not in by_path:
-                    raise ValueError("erofs: cannot place " + found[k])
-                if kinds[k] == "dir":
-                    nn: MkNode = mk_dir(_basename(found[k]))
-                    mk_add(by_path[par], nn)
-                    by_path[found[k]] = nn
+        f: list[str] = line.split("\t")
+        ino: ErofsInode = erofs_inode(img, int(f[0]))
+        out: File = _create(f[1])
+        off: int = 0
+        while off < ino.size:
+            part: list[int] = erofs_read(img, ino, off, CHUNK)
+            _write(out, part)
+            off += len(part)
+        out.close()
+
+
+# ------------------------------------------------------------------ the folder as a tree
+
+class _Folder:
+    """A folder made by `erofs_file_extract`, read back as a node tree."""
+    top: MkNode
+    opt: MkOptions
+    compress: str
+    level: int
+    by_path: dict[str, MkNode]
+    disk_of: dict[str, str]         # manifest path -> path below rootfs, when they differ
+
+    def __init__(self, srcdir: str) -> None:
+        mp: str = fs.path_join(srcdir, "erofs.txt")
+        if not fs.is_file(mp):
+            raise ValueError("erofs: erofs.txt not found in " + srcdir)
+        root: str = fs.path_join(srcdir, "rootfs")
+        self.opt = MkOptions()
+        self.compress = ""
+        self.level = 0
+        self.top = mk_dir("")
+        self.by_path = {}
+        self.by_path[""] = self.top
+        self.disk_of = {}
+        self.disk_of[""] = ""
+        entries: list[str] = []
+        xattr_lines: list[str] = []
+        for line in fs.read_text(mp).split("\n"):
+            ln: str = line
+            if ln.endswith("\r"):
+                ln = ln[0:len(ln) - 1]
+            if ln.startswith("blkbits="):
+                self.opt.blkbits = int(ln[8:len(ln)])
+            elif ln.startswith("build_time="):
+                self.opt.build_time = int(ln[11:len(ln)])
+            elif ln.startswith("compress="):
+                self.compress = ln[9:len(ln)]
+            elif ln.startswith("level="):
+                self.level = int(ln[6:len(ln)])
+            elif ln.startswith("volume_name="):
+                self.opt.volume_name = ln[12:len(ln)]
+            elif ln.startswith("uuid="):
+                u: list[int] = _unhex(ln[5:len(ln)])
+                if len(u) == 16:
+                    self.opt.uuid = u
+            elif ln.startswith("x\t"):
+                xattr_lines.append(ln)
+            elif ln.startswith("d\t"):
+                d: list[str] = ln.split("\t")
+                self.disk_of[d[1]] = d[2]
+            elif ln.startswith("n\t"):
+                entries.append(ln)
+        seen: dict[str, bool] = {}
+        for e in entries:
+            f: list[str] = e.split("\t")
+            if len(f) < 8:
+                raise ValueError("erofs: bad manifest line")
+            kind: str = f[1]
+            path: str = f[7]
+            target: str = ""
+            if len(f) > 8:
+                target = f[8]
+            md: int = int(f[2])
+            uid: int = int(f[3])
+            gid: int = int(f[4])
+            mt: int = int(f[5])
+            rdev: int = int(f[6])
+            if path == ".":
+                self.top.mode = md
+                self.top.uid = uid
+                self.top.gid = gid
+                self.top.mtime = mt
+                continue
+            parent: str = _dirname(path)
+            if parent not in self.by_path:
+                raise ValueError("erofs: parent of " + path + " is not listed before it")
+            rel: str = self.disk_of[path] if path in self.disk_of else path
+            nd: MkNode = MkNode()
+            if kind == "hardlink":
+                if target not in self.by_path:
+                    raise ValueError("erofs: hard link " + path + " comes before its target")
+                nd = mk_hardlink(_basename(path), self.by_path[target])
+            elif kind == "dir":
+                nd = mk_dir(_basename(path), md, uid, gid)
+            elif kind == "file":
+                disk: str = _disk(root, rel)
+                if not fs.is_file(disk):
+                    raise ValueError("erofs: file listed in erofs.txt is missing: " + path)
+                nd = mk_file(_basename(path), [], md, uid, gid)
+                nd.source = disk
+                nd.fsize = fs.file_size(disk)
+            elif kind == "symlink":
+                nd = mk_symlink(_basename(path), target, uid, gid)
+            else:
+                nd = mk_special(_basename(path), kind, rdev, md, uid, gid)
+            nd.mtime = mt
+            mk_add(self.by_path[parent], nd)
+            self.by_path[path] = nd
+            seen[rel.lower()] = True
+        new: list[str] = []
+        if fs.is_dir(root):
+            self._added(root, "", "", seen, new)
+        for xln in xattr_lines:
+            xf: list[str] = xln.split("\t")
+            if len(xf) < 4:
+                raise ValueError("erofs: bad xattr line")
+            xp: str = xf[1]
+            if xp == ".":
+                xp = ""
+            if xp in self.by_path:
+                mk_xattr(self.by_path[xp], xf[2], _unhex(xf[3]))
+        # What was put in by hand takes the SELinux label of its directory (parents come first).
+        for added in new:
+            for x in self.by_path[_dirname(added)].xattrs:
+                if x.name == "security.selinux":
+                    mk_xattr(self.by_path[added], x.name, x.value)
+
+    def _added(self, root: str, rel: str, path: str, seen: dict[str, bool], new: list[str]) -> None:
+        """Take in what was put into the folder after the extraction."""
+        known: dict[str, str] = {}
+        for k in self.disk_of:
+            if _dirname(self.disk_of[k]) == rel:
+                known[self.disk_of[k].lower()] = k
+        for d in fs.read_dir(_disk(root, rel)):
+            sub: str = _join(rel, d.name)
+            low: str = sub.lower()
+            real: str = known[low] if low in known else _join(path, d.name)
+            if low not in seen:
+                if d.is_dir():
+                    nn: MkNode = mk_dir(d.name)
+                    mk_add(self.by_path[path], nn)
+                    self.by_path[real] = nn
                 else:
-                    mk_add(by_path[par], mk_file(_basename(found[k]), fs.read_file(_disk(root, found[k]))))
+                    disk: str = _disk(root, sub)
+                    nf: MkNode = mk_file(d.name, [])
+                    nf.source = disk
+                    nf.fsize = fs.file_size(disk)
+                    mk_add(self.by_path[path], nf)
+                    self.by_path[real] = nf
+                new.append(real)
+            if d.is_dir():
+                self._added(root, sub, real, seen, new)
+
+
+# ------------------------------------------------------------------ compression job
+
+def _compress_job(job: str, lines: list[str]) -> None:
+    """For every file write its data blocks to <job>.bin and its cluster list to <job>.idx.
+    A file that does not shrink is stored as its whole blocks (the tail is added later)."""
+    h: list[str] = lines[0].split("\t")
+    calg: str = h[0]
+    level: int = int(h[1])
+    blksz: int = int(h[2])
+    maxp: int = int(h[3])
+    out: File = _create(job + ".bin")
+    index: File = _create(job + ".idx")
+    block: int = mem.alloc(MAXIN)
+    written: int = 0
+    for line in lines[1:len(lines)]:
+        if line == "":
+            continue
+        f: list[str] = line.split("\t")
+        size: int = int(f[0])
+        src: File = _open(f[1])
+        if src.size() != size:
+            raise ValueError("erofs: " + f[1] + " changed while packing")
+        blocks: int = 0
+        ext: list[int] = []
+        full_blocks: int = (size + blksz - 1) // blksz
+        if calg != "" and size >= 2 * blksz:
+            buf: list[int] = []
+            base: int = 0
+            got_to: int = 0
+            pos: int = 0
+            pend: list[int] = []
+            res: list[int] = [0]
+            hres: list[int] = [0, 0]
+            while pos < size:
+                if got_to < size and got_to - pos < MAXIN:
+                    n: int = size - got_to
+                    if n > CHUNK:
+                        n = CHUNK
+                    more: list[int] = fs.read_range(f[1], got_to, n)
+                    if len(more) != n:
+                        raise ValueError("erofs: cannot read " + f[1])
+                    buf = buf[pos - base:len(buf)]
+                    buf.extend(more)
+                    base = pos
+                    got_to += n
+                at: int = pos - base
+                covered: int = 0
+                comp: list[int] = []
+                if len(buf) - at > blksz:
+                    if calg == "lz4":
+                        wend: int = at + maxp * blksz
+                        if wend > len(buf):
+                            wend = len(buf)
+                        comp = lz4_block_compress_fit(buf, at, wend, blksz, res)
+                        covered = res[0]
+                    elif calg == "lz4hc":
+                        comp = lz4hc_fit(buf, at, len(buf), blksz, level, MAXIN, hres)
+                        covered = hres[0]
+                    else:
+                        comp = deflate_fit(buf, at, len(buf), blksz, level, MAXIN, hres)
+                        covered = hres[0]
+                kind: int = 0
+                if covered > blksz:
+                    kind = 1
+                    pad: list[int] = [0] * (blksz - len(comp))
+                    if calg == "deflate":
+                        pend.extend(comp)
+                        pend.extend(pad)
+                    else:
+                        pend.extend(pad)
+                        pend.extend(comp)
+                else:
+                    covered = blksz
+                    if pos + covered > size:
+                        covered = size - pos
+                    pend.extend(buf[at:at + covered])
+                    if covered < blksz:
+                        tail: list[int] = [0] * (blksz - covered)
+                        pend.extend(tail)
+                v: int = pos
+                for b in range(5):
+                    ext.append((v >> (8 * b)) & 255)
+                ext.append(kind)
+                pos += covered
+                blocks += 1
+                if len(pend) >= CHUNK:
+                    _write(out, pend)
+                    pend = []
+            _write(out, pend)
+        if blocks > 0 and blocks < full_blocks:
+            written += blocks * blksz
+        else:
+            # not worth it: put the whole blocks of the file over what was written
+            blocks = 0
+            ext = []
+            if not out.seek(written, FILE_BEGIN):
+                raise ValueError("erofs: cannot seek " + out.path)
+            whole: int = size // blksz * blksz
+            _copy(src, out, whole, block)
+            written += whole
+        src.close()
+        rec: list[int] = []
+        for b2 in range(4):
+            rec.append((blocks >> (8 * b2)) & 255)
+        rec.extend(ext)
+        _write(index, rec)
+    mem.free(block)
+    out.close()
+    index.close()
+
+
+# ------------------------------------------------------------------ packing
+
+def erofs_file_pack(srcdir: str, dst: str, compress: str = "", level: int = 0, jobs: int = 1) -> int:
+    """Build image file `dst` from folder `srcdir` (made by `erofs_file_extract`).
+    `compress` is "lz4", "lz4hc" or "deflate" with `level` (lz4hc 1..12, deflate
+    1..9, 0 = default), "none" for an uncompressed image, or "" to follow the
+    `compress=` / `level=` lines of erofs.txt (no line means uncompressed). File data
+    is compressed by `jobs` processes. Returns the number of names in the image.
+
+    Layout: superblock block, file data, directory blocks, then the inodes."""
+    tree: _Folder = _Folder(srcdir)
+    opt: MkOptions = tree.opt
+    opt.compress = compress
+    opt.level = level
+    if compress == "" and (tree.compress == "lz4" or tree.compress == "lz4hc" or tree.compress == "deflate"):
+        opt.compress = tree.compress
+        if level == 0:
+            opt.level = tree.level
+    calg: str = erofs_check_options(opt)
+    clevel: int = erofs_level(calg, opt.level)
+    blksz: int = 1 << opt.blkbits
+    order: list[MkNode] = erofs_collect(tree.top)
+
+    # 1. file data, compressed by the workers
+    files: list[MkNode] = []
+    lines: list[str] = []
+    weights: list[int] = []
+    for n in order:
+        if n.kind == "file":
+            files.append(n)
+            lines.append(str(n.fsize) + "\t" + n.source)
+            weights.append(n.fsize + 4096)
+    tmp: str = dst + ".parts"
+    fs.create_dir_all(tmp)
+    head: str = calg + "\t" + str(clevel) + "\t" + str(blksz) + "\t" + str(opt.max_pcluster)
+    # More groups than processes, so that one slow group does not leave the others idle.
+    parts: list[str] = _write_jobs(tmp, head, lines, weights, jobs)
+    _run_jobs("compress", parts, jobs)
+
+    # 2. cluster lists
+    k: int = 0
+    for part in parts:
+        idx: list[int] = fs.read_file(part + ".idx")
+        at: int = 0
+        while at < len(idx):
+            node: MkNode = files[k]
             k += 1
-    for xln in xattr_lines:
-        xf: list[str] = xln.split("\t")
-        if len(xf) < 4:
-            raise ValueError("erofs: bad xattr line")
-        xp: str = xf[1]
-        if xp == ".":
-            xp = ""
-        if xp in by_path:
-            mk_xattr(by_path[xp], xf[2], _unhex(xf[3]))
-    img: list[int] = erofs_build(top, opt)
-    fs.write_file(dst, img)
-    return len(by_path)
+            cnt: int = idx[at] | (idx[at + 1] << 8) | (idx[at + 2] << 16) | (idx[at + 3] << 24)
+            at += 4
+            node.cblocks = cnt
+            node.cext_start = [0] * cnt
+            node.cext_kind = [0] * cnt
+            node.cext_blk = [0] * cnt
+            i: int = 0
+            while i < cnt:
+                node.cext_start[i] = idx[at] | (idx[at + 1] << 8) | (idx[at + 2] << 16) | (idx[at + 3] << 24) | (idx[at + 4] << 32)
+                node.cext_kind[i] = idx[at + 5]
+                node.cext_blk[i] = i
+                at += 6
+                i += 1
+    if k != len(files):
+        raise ValueError("erofs: the workers did not report every file")
+
+    # 3. places of the inodes; the first one leaves nid 0 free
+    sizes: list[int] = []
+    pos: int = 32
+    for n2 in order:
+        size: int = erofs_node_size(n2, blksz)
+        sizes.append(size)
+        pos = erofs_place(n2, pos, opt, size, n2.kind == "file" and n2.cblocks > 0)
+    for n3 in order:
+        n3.nid = n3.meta_off // 32
+
+    # 4. data blocks
+    out: File = _create(dst)
+    block: int = mem.alloc(MAXIN)
+    zero: list[int] = [0] * blksz
+    _write(out, zero)
+    blk: int = 1
+    fi: int = 0
+    for part2 in parts:
+        blob: File = _open(part2 + ".bin")
+        stop: int = fi + len(fs.read_text(part2 + ".lst").split("\n")) - 2
+        while fi < stop:
+            nf: MkNode = files[fi]
+            fi += 1
+            nf.first_blk = blk
+            if nf.cblocks > 0:
+                _copy(blob, out, nf.cblocks * blksz, block)
+                blk += nf.cblocks
+                continue
+            whole: int = nf.fsize // blksz
+            _copy(blob, out, whole * blksz, block)
+            blk += whole
+            if nf.nblocks > whole:
+                last: list[int] = fs.read_range(nf.source, whole * blksz, nf.fsize - whole * blksz)
+                _write(out, last)
+                _write(out, zero[0:blksz - len(last)])
+                blk += 1
+        blob.close()
+    dirs: dict[int, list[int]] = {}
+    for n4 in order:
+        if n4.kind == "file":
+            continue
+        data: list[int] = []
+        if n4.kind == "dir":
+            data = erofs_dir_data(n4, blksz)
+        elif n4.kind == "symlink":
+            data = n4.data
+        n4.first_blk = blk
+        if n4.nblocks > 0:
+            have: int = n4.nblocks * blksz
+            if have > len(data):
+                have = len(data)
+            _write(out, data[0:have])
+            _write(out, zero[0:n4.nblocks * blksz - have])
+            blk += n4.nblocks
+        dirs[n4.uid_] = data
+
+    # 5. inodes, after the data
+    meta_blk: int = blk
+    meta: list[int] = [0] * ((pos + blksz - 1) // blksz * blksz)
+    j: int = 0
+    while j < len(order):
+        nm: MkNode = order[j]
+        sz: int = sizes[j]
+        j += 1
+        doff: int = erofs_put_inode(meta, nm, sz, calg, blksz)
+        if nm.layout != 2:
+            continue
+        cut: int = sz // blksz * blksz
+        rest: list[int] = fs.read_range(nm.source, cut, sz - cut) if nm.kind == "file" else dirs[nm.uid_][cut:sz]
+        if len(rest) != sz - cut:
+            raise ValueError("erofs: cannot read " + nm.source)
+        m: int = 0
+        while m < len(rest):
+            meta[doff + m] = rest[m]
+            m += 1
+    _write(out, meta)
+    total: int = meta_blk + len(meta) // blksz
+    first: list[int] = [0] * (blksz if blksz >= 2048 else 2048)
+    erofs_super(first, opt, calg, tree.top.nid, len(order), total, meta_blk)
+    if not out.seek(0, FILE_BEGIN):
+        raise ValueError("erofs: cannot seek " + dst)
+    _write(out, first[0:blksz])
+    out.close()
+    mem.free(block)
+    fs.remove_all(tmp)
+    return len(tree.by_path)
+
+
+# ------------------------------------------------------------------ verification
+
+def erofs_file_verify(image: str, srcdir: str, jobs: int = 1) -> list[str]:
+    """Compare `image` with the folder it should hold: names, kinds, modes, owners, link
+    targets, extended attributes and file contents. Returns the differences."""
+    tree: _Folder = _Folder(srcdir)
+    img: ErofsImage = erofs_open_file(image)
+    order: list[MkNode] = erofs_collect(tree.top)
+    out: list[str] = []
+    found: dict[str, bool] = {}
+    work: list[str] = []
+    weights: list[int] = []
+    for nd in erofs_walk(img):
+        found[nd.path] = True
+        label: str = nd.path if nd.path != "" else "."
+        if nd.path not in tree.by_path:
+            out.append("only in the image: " + label)
+            continue
+        want: MkNode = tree.by_path[nd.path].link
+        if nd.kind != want.kind:
+            out.append(label + ": kind " + nd.kind + " instead of " + want.kind)
+            continue
+        if nd.mode != (want.mode & 0xFFF) or nd.uid != want.uid or nd.gid != want.gid:
+            out.append(label + ": mode or owner differs")
+        if nd.kind == "symlink" and nd.target != want.target:
+            out.append(label + ": link target differs")
+        ino: ErofsInode = erofs_inode(img, nd.nid)
+        have: list[str] = []
+        if ino.xcount > 0:
+            for x in erofs_xattrs(img, ino):
+                have.append(x.name + "=" + _hex(x.value))
+        must: list[str] = []
+        for w in want.xattrs:
+            must.append(w.name + "=" + _hex(w.value))
+        have.sort()
+        must.sort()
+        if have != must:
+            out.append(label + ": extended attributes differ")
+        if nd.kind == "file":
+            if nd.size != want.fsize:
+                out.append(label + ": size " + str(nd.size) + " instead of " + str(want.fsize))
+            else:
+                work.append(str(nd.nid) + "\t" + want.source + "\t" + label)
+                weights.append(nd.size + 4096)
+    for p in tree.by_path:
+        if p not in found:
+            out.append("missing in the image: " + p)
+    tmp: str = image + ".verify"
+    fs.create_dir_all(tmp)
+    parts: list[str] = _write_jobs(tmp, image, work, weights, jobs)
+    _run_jobs("verify", parts, jobs)
+    for part in parts:
+        for line in fs.read_text(part + ".diff").split("\n"):
+            if line != "":
+                out.append(line)
+    fs.remove_all(tmp)
+    return out
+
+
+def _verify_job(job: str, lines: list[str]) -> None:
+    img: ErofsImage = erofs_open_file(lines[0])
+    bad: list[str] = []
+    for line in lines[1:len(lines)]:
+        if line == "":
+            continue
+        f: list[str] = line.split("\t")
+        ino: ErofsInode = erofs_inode(img, int(f[0]))
+        off: int = 0
+        while off < ino.size:
+            got: list[int] = erofs_read(img, ino, off, CHUNK)
+            if len(got) == 0 or got != fs.read_range(f[1], off, len(got)):
+                bad.append(f[2] + ": content differs")
+                break
+            off += len(got)
+    fs.write_text(job + ".diff", "\n".join(bad))

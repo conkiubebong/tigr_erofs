@@ -1,0 +1,394 @@
+"""High-compression LZ4 block encoder (`lz4hc`, levels 1..12) for EROFS.
+
+The output is plain LZ4 block format, the same as the greedy `lz4` writer, so
+any LZ4 block decoder (and the EROFS legacy lz4 path) reads it.
+Levels 1..9 use hash chains with lazy matching, the chain depth doubles with
+each level (2, 3, 4, 8, ... 256 candidates). Levels 10..12 run an optimal parse
+(dynamic programming over the LZ4 sequence prices) with 96, 512 and 4096
+candidates. Output is valid and deterministic but not byte identical to
+liblz4's `LZ4_compress_HC`.
+
+`lz4hc_fit` is what the image writer uses: as much input as one block of at
+most `limit` bytes can hold (an EROFS pcluster of one block).
+No dependency; written from the LZ4 block format description.
+"""
+
+
+class _Seqs:
+    s_lit: list[int]
+    s_litlen: list[int]
+    s_mlen: list[int]
+    s_dist: list[int]
+    s_cum: list[int]
+    cum: int
+
+    def __init__(self) -> None:
+        self.s_lit = []
+        self.s_litlen = []
+        self.s_mlen = []
+        self.s_dist = []
+        self.s_cum = []
+        self.cum = 0
+
+
+def _ext(n: int) -> int:
+    if n < 15:
+        return 0
+    return (n - 15) // 255 + 1
+
+
+def _add_seq(sq: _Seqs, anchor: int, litlen: int, ml: int, dist: int) -> None:
+    sq.cum += 1 + _ext(litlen) + litlen + 2 + _ext(ml - 4)
+    sq.s_lit.append(anchor)
+    sq.s_litlen.append(litlen)
+    sq.s_mlen.append(ml)
+    sq.s_dist.append(dist)
+    sq.s_cum.append(sq.cum)
+
+
+def _hash4(src: list[int], p: int, hmask: int) -> int:
+    v: int = src[p] | (src[p + 1] << 8) | (src[p + 2] << 16) | (src[p + 3] << 24)
+    return ((v * 1597334677) >> 15) & hmask
+
+
+def _find(src: list[int], start: int, n: int, i: int, head: list[int], prev: list[int], hmask: int, attempts: int, nice: int, above: int, res: list[int]) -> None:
+    """Insert `i` into the chains and look for a match longer than `above`;
+    res[0] = length (0 when none), res[1] = distance."""
+    h: int = _hash4(src, start + i, hmask)
+    cand: int = head[h]
+    prev[i] = cand
+    head[h] = i
+    res[0] = 0
+    res[1] = 0
+    maxl: int = n - 5 - i
+    best: int = above
+    if best >= maxl:
+        return
+    b: int = start + i
+    cnt: int = attempts
+    while cand >= 0 and cnt > 0:
+        d: int = i - cand
+        if d > 65535:
+            break
+        a: int = start + cand
+        if src[a + best] == src[b + best] and src[a] == src[b] and src[a + 1] == src[b + 1]:
+            l: int = 0
+            while l < maxl and src[a + l] == src[b + l]:
+                l += 1
+            if l > best:
+                best = l
+                res[0] = l
+                res[1] = d
+                if l >= nice or l >= maxl:
+                    break
+        cand = prev[cand]
+        cnt -= 1
+
+
+def _attempts(level: int) -> int:
+    if level == 1:
+        return 2
+    if level == 2:
+        return 3
+    if level == 3:
+        return 4
+    if level == 4:
+        return 8
+    if level == 5:
+        return 16
+    if level == 6:
+        return 32
+    if level == 7:
+        return 64
+    if level == 8:
+        return 128
+    if level == 9:
+        return 256
+    if level == 10:
+        return 96
+    if level == 11:
+        return 512
+    return 4096
+
+
+def _parse_lazy(src: list[int], start: int, n: int, level: int, sq: _Seqs) -> None:
+    hbits: int = 10
+    while (1 << hbits) < n and hbits < 16:
+        hbits += 1
+    hmask: int = (1 << hbits) - 1
+    head: list[int] = [-1] * (1 << hbits)
+    prev: list[int] = [-1] * (n + 1)
+    res: list[int] = [0, 0]
+    att: int = _attempts(level)
+    nice: int = 64
+    if level >= 7:
+        nice = 256
+    mflimit: int = n - 12
+    i: int = 0
+    anchor: int = 0
+    ins: int = 0
+    while i <= mflimit:
+        _find(src, start, n, i, head, prev, hmask, att, nice, 3, res)
+        ins = i + 1
+        ml: int = res[0]
+        md: int = res[1]
+        if ml == 0:
+            i += 1
+            continue
+        while ml < nice and i + 1 <= mflimit:
+            _find(src, start, n, i + 1, head, prev, hmask, att, nice, ml, res)
+            ins = i + 2
+            if res[0] > ml:
+                i += 1
+                ml = res[0]
+                md = res[1]
+            else:
+                break
+        _add_seq(sq, anchor, i - anchor, ml, md)
+        i += ml
+        anchor = i
+        while ins < i and ins <= mflimit:
+            hh: int = _hash4(src, start + ins, hmask)
+            prev[ins] = head[hh]
+            head[hh] = ins
+            ins += 1
+
+
+def _parse_opt(src: list[int], start: int, n: int, level: int, sq: _Seqs) -> None:
+    """Optimal parse: cheapest path through the LZ4 sequence prices."""
+    hbits: int = 10
+    while (1 << hbits) < n and hbits < 16:
+        hbits += 1
+    hmask: int = (1 << hbits) - 1
+    head: list[int] = [-1] * (1 << hbits)
+    prev: list[int] = [-1] * (n + 1)
+    res: list[int] = [0, 0]
+    att: int = _attempts(level)
+    nice: int = 64
+    if level == 11:
+        nice = 128
+    elif level >= 12:
+        nice = 512
+    big: int = 1 << 40
+    price: list[int] = [big] * (n + 1)
+    flen: list[int] = [0] * (n + 1)
+    fdist: list[int] = [0] * (n + 1)
+    lrun: list[int] = [0] * (n + 1)
+    price[0] = 0
+    mflimit: int = n - 12
+    i: int = 0
+    while i < n:
+        cur: int = price[i]
+        ll: int = lrun[i]
+        np: int = cur + 1
+        if ll + 1 >= 15 and (ll + 1 - 15) % 255 == 0:
+            np += 1
+        if np < price[i + 1]:
+            price[i + 1] = np
+            flen[i + 1] = 0
+            lrun[i + 1] = ll + 1
+        if i <= mflimit:
+            _find(src, start, n, i, head, prev, hmask, att, nice, 3, res)
+            ml: int = res[0]
+            if ml >= 4:
+                md: int = res[1]
+                if ml >= nice:
+                    pj: int = cur + 3 + _ext(ml - 4)
+                    if pj <= price[i + ml]:
+                        price[i + ml] = pj
+                        flen[i + ml] = ml
+                        fdist[i + ml] = md
+                        lrun[i + ml] = 0
+                    # long match: take it, only register the skipped positions
+                    q: int = i + 1
+                    while q < i + ml and q <= mflimit:
+                        hq: int = _hash4(src, start + q, hmask)
+                        prev[q] = head[hq]
+                        head[hq] = q
+                        q += 1
+                    i += ml
+                    continue
+                m: int = 4
+                while m <= ml:
+                    pm: int = cur + 3 + _ext(m - 4)
+                    if pm <= price[i + m]:
+                        price[i + m] = pm
+                        flen[i + m] = m
+                        fdist[i + m] = md
+                        lrun[i + m] = 0
+                    m += 1
+        i += 1
+    # walk back from the end
+    ms: list[int] = []
+    mm: list[int] = []
+    md2: list[int] = []
+    pos: int = n
+    while pos > 0:
+        if flen[pos] == 0:
+            pos -= 1
+        else:
+            ms.append(pos - flen[pos])
+            mm.append(flen[pos])
+            md2.append(fdist[pos])
+            pos -= flen[pos]
+    anchor: int = 0
+    k: int = len(ms) - 1
+    while k >= 0:
+        _add_seq(sq, anchor, ms[k] - anchor, mm[k], md2[k])
+        anchor = ms[k] + mm[k]
+        k -= 1
+
+
+def _finish(src: list[int], start: int, n: int, limit: int, sq: _Seqs, res: list[int]) -> list[int]:
+    """Emit the longest prefix of the sequences that fits `limit` bytes, closed
+    by a literal run; res[0] = input bytes covered."""
+    j: int = len(sq.s_cum)
+    while j > 0 and sq.s_cum[j - 1] + 6 > limit:
+        j -= 1
+    if j < len(sq.s_cum):
+        # the next sequence does not fit whole: keep a shortened match of it
+        pb: int = 0
+        if j > 0:
+            pb = sq.s_cum[j - 1]
+        lit1: int = sq.s_litlen[j]
+        fixedc: int = 1 + _ext(lit1) + lit1 + 2
+        a1: int = limit - pb - 6 - fixedc
+        if a1 >= 0:
+            m1: int = 18 + 255 * a1
+            if m1 > sq.s_mlen[j]:
+                m1 = sq.s_mlen[j]
+            if m1 >= 4:
+                sq.s_mlen[j] = m1
+                sq.s_cum[j] = pb + fixedc + _ext(m1 - 4)
+                j += 1
+    base: int = 0
+    e: int = 0
+    ell: int = 0
+    while True:
+        base = 0
+        e = 0
+        if j > 0:
+            base = sq.s_cum[j - 1]
+            e = sq.s_lit[j - 1] + sq.s_litlen[j - 1] + sq.s_mlen[j - 1]
+        ell = limit - base - 1
+        while ell > 0 and 1 + _ext(ell) + ell > limit - base:
+            ell -= 1
+        if ell > n - e:
+            ell = n - e
+        if ell < 0:
+            ell = 0
+        # LZ4 end of block: 5 literals at least, and the last match starts 12 bytes
+        # or more before the end. A cut can break this; then give up that sequence.
+        if j > 0 and (ell < 5 or sq.s_mlen[j - 1] + ell < 12):
+            j -= 1
+            continue
+        break
+    out: list[int] = []
+    k: int = 0
+    while k < j:
+        lit: int = sq.s_litlen[k]
+        ml2: int = sq.s_mlen[k] - 4
+        tok: int = 0
+        if lit >= 15:
+            tok = 0xF0
+        else:
+            tok = lit << 4
+        if ml2 >= 15:
+            tok = tok | 15
+        else:
+            tok = tok | ml2
+        out.append(tok)
+        if lit >= 15:
+            r: int = lit - 15
+            while r >= 255:
+                out.append(255)
+                r -= 255
+            out.append(r)
+        a: int = start + sq.s_lit[k]
+        t: int = 0
+        while t < lit:
+            out.append(src[a + t])
+            t += 1
+        out.append(sq.s_dist[k] & 255)
+        out.append(sq.s_dist[k] >> 8)
+        if ml2 >= 15:
+            r2: int = ml2 - 15
+            while r2 >= 255:
+                out.append(255)
+                r2 -= 255
+            out.append(r2)
+        k += 1
+    if ell < 15:
+        out.append(ell << 4)
+    else:
+        out.append(0xF0)
+        r3: int = ell - 15
+        while r3 >= 255:
+            out.append(255)
+            r3 -= 255
+        out.append(r3)
+    q: int = start + e
+    z: int = 0
+    while z < ell:
+        out.append(src[q + z])
+        z += 1
+    res[0] = e + ell
+    return out
+
+
+def lz4hc_fit(src: list[int], start: int, cap_end: int, limit: int, level: int, maxin: int, res: list[int]) -> list[int]:
+    """LZ4 block of a prefix of `src[start:cap_end]` (at most `maxin` bytes) in at
+    most `limit` bytes. res[0] = input bytes covered; res[1] is a window hint
+    kept between calls on the same file (start with 0)."""
+    if level < 1 or level > 12:
+        raise ValueError("erofs: lz4hc level must be 1..12")
+    remaining: int = cap_end - start
+    if remaining > maxin:
+        remaining = maxin
+    res[0] = 0
+    if remaining <= 0:
+        return []
+    w: int = res[1]
+    if w <= 0:
+        w = limit * 3
+    if w > remaining:
+        w = remaining
+    tries: int = 0
+    sq: _Seqs = _Seqs()
+    out: list[int] = []
+    while True:
+        sq = _Seqs()
+        if w >= 13:
+            if level >= 10:
+                _parse_opt(src, start, w, level, sq)
+            else:
+                _parse_lazy(src, start, w, level, sq)
+        out = _finish(src, start, w, limit, sq, res)
+        if res[0] == w and w < remaining and tries < 3 and len(out) * 100 < limit * 88:
+            nw: int = w * limit // (len(out) + 1) * 105 // 100
+            if nw <= w:
+                nw = w + w // 8 + 1
+            if nw > remaining:
+                nw = remaining
+            w = nw
+            tries += 1
+            continue
+        break
+    cov: int = res[0]
+    hint: int = cov + cov // 8 + 64
+    if cov == w:
+        hint = w * limit // (len(out) + 1)
+    if hint > maxin:
+        hint = maxin
+    res[1] = hint
+    return out
+
+
+def lz4hc_compress(data: list[int], level: int = 9) -> list[int]:
+    """A complete LZ4 block of `data`."""
+    res: list[int] = [0, len(data)]
+    big: int = len(data) + len(data) // 255 + 64
+    out: list[int] = lz4hc_fit(data, 0, len(data), big, level, len(data), res)
+    if res[0] != len(data):
+        raise ValueError("erofs: lz4hc did not cover the input")
+    return out
