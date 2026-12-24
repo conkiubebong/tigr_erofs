@@ -19,7 +19,7 @@
   "versions": {
     "v0.3.0": {
       "url": "https://github.com/conkiubebong/tigr_erofs/releases/download/v0.3.0/tigr_erofs-v0.3.0.zip",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "f1388958c70272f26b3e2b8da1657a372199bccc7a783f88e0b16e1d57cbdfce",
       "date": "2026-12-25",
       "dependencies": {
         "tigr_fs": "v0.2.5",
