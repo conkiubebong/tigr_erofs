@@ -152,14 +152,17 @@ t.ok(erofs_read_all(c, erofs_inode(c, erofs_lookup(c, "added.txt"))) == text("ne
 byhand: list[ErofsXattr] = erofs_xattrs(c, erofs_inode(c, erofs_lookup(c, "bin/byhand")))
 t.ok(len(byhand) == 1 and byhand[0].value == text("u:object_r:system_file:s0"), "an added file takes the label of its directory")
 
-# missing listed file
+# a listed file or folder that was deleted is left out of the image
 fs.remove_file(fs.path_join(out, "rootfs\\init.rc"))
-miss: bool = False
-try:
-    erofs_file_pack(out, back, "")
-except ValueError:
-    miss = True
-t.ok(miss, "missing listed file rejected")
+fs.remove_all(fs.path_join(out, "rootfs\\bin"))
+erofs_file_pack(out, back, "")
+d: ErofsImage = erofs_open_file(back)
+left: str = ""
+for z in erofs_walk(d):
+    left += z.path + ","
+t.ok(left == ",added.txt,bad:name.txt,big.bin,empty_dir,newdir,newdir/inner,null,", "deleted entries left out: " + left)
+gone_diffs: list[str] = erofs_file_verify(back, out)
+t.ok(len(gone_diffs) == 0, "image with deletions verifies: " + ",".join(gone_diffs))
 nom: bool = False
 try:
     erofs_file_pack(fs.path_join(base, "nothing"), back, "")

@@ -285,11 +285,19 @@ def _job(kind: str, path: str) -> None:
 
 # ------------------------------------------------------------------ extraction
 
-def erofs_file_extract(src: str, outdir: str, jobs: int = 1) -> int:
+def _or(path: str, folder: str, name: str) -> str:
+    if path != "":
+        return path
+    return fs.path_join(folder, name)
+
+
+def erofs_file_extract(src: str, outdir: str, jobs: int = 1, tree: str = "", manifest: str = "") -> int:
     """Extract image file `src` into folder `outdir` with `jobs` processes. Returns the
-    number of nodes (root included). Raises ValueError for a bad image."""
+    number of nodes (root included). Raises ValueError for a bad image. `tree` and
+    `manifest` keep the files and `erofs.txt` somewhere else than in `outdir`."""
     img: ErofsImage = erofs_open_file(src)
-    root: str = fs.path_join(outdir, "rootfs")
+    root: str = _or(tree, outdir, "rootfs")
+    fs.create_dir_all(outdir)
     fs.create_dir_all(root)
     nodes: list[ErofsNode] = erofs_walk(img)
     hdr: str = "erofs=1\nblkbits=" + str(img.blkbits) + "\nbuild_time=" + str(img.build_time) + "\nvolume_name=" + img.volume_name + "\nuuid=" + _hex(img.uuid) + "\n"
@@ -353,7 +361,7 @@ def erofs_file_extract(src: str, outdir: str, jobs: int = 1) -> int:
                 xl.append("x\t" + label + "\t" + x.name + "\t" + _hex(x.value))
     if zalg == "lz4" or zalg == "deflate":
         hdr += "compress=" + zalg + "\n"
-    tmp: str = fs.path_join(outdir, ".erofs-jobs")
+    tmp: str = fs.path_join(outdir, ".erofs-jobs") if tree == "" else _or(manifest, outdir, "erofs.txt") + ".jobs"
     fs.create_dir_all(tmp)
     _run_jobs("extract", _write_jobs(tmp, src, work, weights, jobs), jobs)
     fs.remove_all(tmp)
@@ -361,7 +369,7 @@ def erofs_file_extract(src: str, outdir: str, jobs: int = 1) -> int:
     lines.extend(body)
     lines.extend(dlines)
     lines.extend(xl)
-    fs.write_text(fs.path_join(outdir, "erofs.txt"), hdr + "\n".join(lines) + "\n")
+    fs.write_text(_or(manifest, outdir, "erofs.txt"), hdr + "\n".join(lines) + "\n")
     return len(nodes)
 
 
@@ -392,11 +400,11 @@ class _Folder:
     by_path: dict[str, MkNode]
     disk_of: dict[str, str]         # manifest path -> path below rootfs, when they differ
 
-    def __init__(self, srcdir: str) -> None:
-        mp: str = fs.path_join(srcdir, "erofs.txt")
+    def __init__(self, srcdir: str, rootdir: str = "", manifest: str = "") -> None:
+        mp: str = _or(manifest, srcdir, "erofs.txt")
         if not fs.is_file(mp):
             raise ValueError("erofs: erofs.txt not found in " + srcdir)
-        root: str = fs.path_join(srcdir, "rootfs")
+        root: str = _or(rootdir, srcdir, "rootfs")
         self.opt = MkOptions()
         self.compress = ""
         self.level = 0
@@ -432,7 +440,11 @@ class _Folder:
                 self.disk_of[d[1]] = d[2]
             elif ln.startswith("n\t"):
                 entries.append(ln)
+        if not fs.is_dir(root):
+            raise ValueError("erofs: rootfs folder not found in " + srcdir)
         seen: dict[str, bool] = {}
+        # Listed entries that were deleted from the folder; they are left out of the image.
+        gone: dict[str, bool] = {}
         for e in entries:
             f: list[str] = e.split("\t")
             if len(f) < 8:
@@ -454,20 +466,29 @@ class _Folder:
                 self.top.mtime = mt
                 continue
             parent: str = _dirname(path)
+            if parent in gone:
+                gone[path] = True
+                continue
             if parent not in self.by_path:
                 raise ValueError("erofs: parent of " + path + " is not listed before it")
             rel: str = self.disk_of[path] if path in self.disk_of else path
             nd: MkNode = MkNode()
             if kind == "hardlink":
+                if target in gone:
+                    raise ValueError("erofs: " + target + " was deleted but its hard link " + path + " remains")
                 if target not in self.by_path:
                     raise ValueError("erofs: hard link " + path + " comes before its target")
                 nd = mk_hardlink(_basename(path), self.by_path[target])
             elif kind == "dir":
+                if not fs.is_dir(_disk(root, rel)):
+                    gone[path] = True
+                    continue
                 nd = mk_dir(_basename(path), md, uid, gid)
             elif kind == "file":
                 disk: str = _disk(root, rel)
                 if not fs.is_file(disk):
-                    raise ValueError("erofs: file listed in erofs.txt is missing: " + path)
+                    gone[path] = True
+                    continue
                 nd = mk_file(_basename(path), [], md, uid, gid)
                 nd.source = disk
                 nd.fsize = fs.file_size(disk)
@@ -637,7 +658,7 @@ def _compress_job(job: str, lines: list[str]) -> None:
 
 # ------------------------------------------------------------------ packing
 
-def erofs_file_pack(srcdir: str, dst: str, compress: str = "", level: int = 0, jobs: int = 1) -> int:
+def erofs_file_pack(srcdir: str, dst: str, compress: str = "", level: int = 0, jobs: int = 1, tree: str = "", manifest: str = "") -> int:
     """Build image file `dst` from folder `srcdir` (made by `erofs_file_extract`).
     `compress` is "lz4", "lz4hc" or "deflate" with `level` (lz4hc 1..12, deflate
     1..9, 0 = default), "none" for an uncompressed image, or "" to follow the
@@ -645,18 +666,18 @@ def erofs_file_pack(srcdir: str, dst: str, compress: str = "", level: int = 0, j
     is compressed by `jobs` processes. Returns the number of names in the image.
 
     Layout: superblock block, file data, directory blocks, then the inodes."""
-    tree: _Folder = _Folder(srcdir)
-    opt: MkOptions = tree.opt
+    folder: _Folder = _Folder(srcdir, tree, manifest)
+    opt: MkOptions = folder.opt
     opt.compress = compress
     opt.level = level
-    if compress == "" and (tree.compress == "lz4" or tree.compress == "lz4hc" or tree.compress == "deflate"):
-        opt.compress = tree.compress
+    if compress == "" and (folder.compress == "lz4" or folder.compress == "lz4hc" or folder.compress == "deflate"):
+        opt.compress = folder.compress
         if level == 0:
-            opt.level = tree.level
+            opt.level = folder.level
     calg: str = erofs_check_options(opt)
     clevel: int = erofs_level(calg, opt.level)
     blksz: int = 1 << opt.blkbits
-    order: list[MkNode] = erofs_collect(tree.top)
+    order: list[MkNode] = erofs_collect(folder.top)
 
     # 1. file data, compressed by the workers
     files: list[MkNode] = []
@@ -776,24 +797,24 @@ def erofs_file_pack(srcdir: str, dst: str, compress: str = "", level: int = 0, j
     _write(out, meta)
     total: int = meta_blk + len(meta) // blksz
     first: list[int] = [0] * (blksz if blksz >= 2048 else 2048)
-    erofs_super(first, opt, calg, tree.top.nid, len(order), total, meta_blk)
+    erofs_super(first, opt, calg, folder.top.nid, len(order), total, meta_blk)
     if not out.seek(0, FILE_BEGIN):
         raise ValueError("erofs: cannot seek " + dst)
     _write(out, first[0:blksz])
     out.close()
     mem.free(block)
     fs.remove_all(tmp)
-    return len(tree.by_path)
+    return len(folder.by_path)
 
 
 # ------------------------------------------------------------------ verification
 
-def erofs_file_verify(image: str, srcdir: str, jobs: int = 1) -> list[str]:
+def erofs_file_verify(image: str, srcdir: str, jobs: int = 1, tree: str = "", manifest: str = "") -> list[str]:
     """Compare `image` with the folder it should hold: names, kinds, modes, owners, link
     targets, extended attributes and file contents. Returns the differences."""
-    tree: _Folder = _Folder(srcdir)
+    folder: _Folder = _Folder(srcdir, tree, manifest)
     img: ErofsImage = erofs_open_file(image)
-    order: list[MkNode] = erofs_collect(tree.top)
+    order: list[MkNode] = erofs_collect(folder.top)
     out: list[str] = []
     found: dict[str, bool] = {}
     work: list[str] = []
@@ -801,10 +822,10 @@ def erofs_file_verify(image: str, srcdir: str, jobs: int = 1) -> list[str]:
     for nd in erofs_walk(img):
         found[nd.path] = True
         label: str = nd.path if nd.path != "" else "."
-        if nd.path not in tree.by_path:
+        if nd.path not in folder.by_path:
             out.append("only in the image: " + label)
             continue
-        want: MkNode = tree.by_path[nd.path].link
+        want: MkNode = folder.by_path[nd.path].link
         if nd.kind != want.kind:
             out.append(label + ": kind " + nd.kind + " instead of " + want.kind)
             continue
@@ -830,7 +851,7 @@ def erofs_file_verify(image: str, srcdir: str, jobs: int = 1) -> list[str]:
             else:
                 work.append(str(nd.nid) + "\t" + want.source + "\t" + label)
                 weights.append(nd.size + 4096)
-    for p in tree.by_path:
+    for p in folder.by_path:
         if p not in found:
             out.append("missing in the image: " + p)
     tmp: str = image + ".verify"
