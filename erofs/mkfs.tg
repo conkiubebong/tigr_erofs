@@ -520,10 +520,12 @@ def _compress_file(n: MkNode, blksz: int, maxp: int, calg: str, level: int) -> N
     hres: list[int] = [0, 0]
     window: int = maxp * blksz
     maxin: int = 256 * blksz
+    # Legacy Android requests a complete final page; reserve a raw EOF tail.
+    compress_end: int = size - size % blksz
     while pos < size:
         wend: int = pos + window
-        if wend > size:
-            wend = size
+        if wend > compress_end:
+            wend = compress_end
         covered: int = 0
         comp: list[int] = []
         if wend - pos > blksz:
@@ -531,10 +533,10 @@ def _compress_file(n: MkNode, blksz: int, maxp: int, calg: str, level: int) -> N
                 comp = lz4_block_compress_fit(n.data, pos, wend, blksz, res)
                 covered = res[0]
             elif calg == "lz4hc":
-                comp = lz4hc_fit(n.data, pos, size, blksz, level, maxin, hres)
+                comp = lz4hc_fit(n.data, pos, compress_end, blksz, level, maxin, hres)
                 covered = hres[0]
             else:
-                comp = deflate_fit(n.data, pos, size, blksz, level, maxin, hres)
+                comp = deflate_fit(n.data, pos, compress_end, blksz, level, maxin, hres)
                 covered = hres[0]
         n.cext_start.append(pos)
         n.cext_blk.append(blk)

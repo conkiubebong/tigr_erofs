@@ -1,7 +1,7 @@
 from erofs import ErofsImage, ErofsInode, ErofsEntry, ErofsXattr, ErofsNode
 from erofs import erofs_open, erofs_inode, erofs_list_dir, erofs_lookup, erofs_read_all, erofs_read, erofs_readlink, erofs_xattrs, erofs_walk, erofs_rdev
 from erofs.mkfs import MkNode, MkOptions, mk_dir, mk_file, mk_symlink, mk_special, mk_add, mk_xattr, erofs_build, lz4_block_compress
-from erofs import lz4_block_decompress
+from erofs import lz4_block_decompress, _zload
 
 
 class Test:
@@ -155,6 +155,27 @@ check(packed2, "lz4 compact", True)
 t.ok(erofs_inode(erofs_open(packed2), erofs_lookup(erofs_open(packed2), "big_text")).layout == 3, "compact layout used")
 t.ok(len(packed2) <= len(packed), "compact index is not bigger")
 opt.index = "full"
+
+# Legacy 4KiB Android EROFS kernel requires an explicit final-page boundary.
+# File length 118384 reproduces the partial EOF on the affected Android image.
+def check_partial_eof(index: str, alg: str) -> None:
+    data: list[int] = pattern(118384, 9)
+    root: MkNode = mk_dir("")
+    mk_add(root, mk_file("partial_eof", data))
+    options: MkOptions = MkOptions()
+    options.compress = alg
+    options.index = index
+    image: ErofsImage = erofs_open(erofs_build(root, options))
+    ino: ErofsInode = erofs_inode(image, erofs_lookup(image, "partial_eof"))
+    t.ok(ino.layout == 1 or ino.layout == 3, "partial EOF is a compressed inode: " + index)
+    _zload(image, ino)
+    t.ok(len(ino.zheads) > 0 and ino.zheads[len(ino.zheads)-1].kind == 0, "partial EOF has raw tail: " + index)
+    t.ok(erofs_read_all(image, ino) == data, "partial EOF preserves exact file bytes: " + index)
+
+check_partial_eof("full", "lz4")
+check_partial_eof("full", "lz4hc")
+check_partial_eof("compact", "lz4")
+check_partial_eof("compact", "lz4hc")
 
 # timestamps that differ from the build time force extended inodes
 root2: MkNode = mk_dir("")

@@ -28,7 +28,7 @@ from win32.file import File, open_read, create, FILE_BEGIN
 from win32.process import spawn, Child, get_env, set_env, unset_env, CREATE_NO_WINDOW
 from win32.path import module_path
 from erofs import Reader, ErofsImage, ErofsInode, ErofsNode, ErofsXattr
-from erofs import erofs_open_reader, erofs_walk, erofs_inode, erofs_inode_alg, erofs_read, erofs_xattrs, utf8_encode
+from erofs import erofs_open_reader, erofs_walk, erofs_inode, erofs_inode_alg, erofs_read, erofs_xattrs, utf8_encode, _zload
 from erofs.mkfs import MkNode, MkOptions, mk_dir, mk_file, mk_symlink, mk_special, mk_add, mk_xattr, mk_hardlink
 from erofs.mkfs import erofs_check_options, erofs_level, erofs_collect, erofs_node_size, erofs_place, erofs_put_inode, erofs_dir_data, erofs_super
 from erofs.lz4hc import lz4hc_fit
@@ -574,6 +574,8 @@ def _compress_job(job: str, lines: list[str]) -> None:
             buf: list[int] = []
             base: int = 0
             got_to: int = 0
+            # Keep the final partial page raw for legacy Android kernels.
+            compress_end: int = size - size % blksz
             pos: int = 0
             pend: list[int] = []
             res: list[int] = [0]
@@ -593,18 +595,19 @@ def _compress_job(job: str, lines: list[str]) -> None:
                 at: int = pos - base
                 covered: int = 0
                 comp: list[int] = []
-                if len(buf) - at > blksz:
+                limit: int = min(len(buf), compress_end - base)
+                if limit - at > blksz:
                     if calg == "lz4":
                         wend: int = at + maxp * blksz
-                        if wend > len(buf):
-                            wend = len(buf)
+                        if wend > limit:
+                            wend = limit
                         comp = lz4_block_compress_fit(buf, at, wend, blksz, res)
                         covered = res[0]
                     elif calg == "lz4hc":
-                        comp = lz4hc_fit(buf, at, len(buf), blksz, level, MAXIN, hres)
+                        comp = lz4hc_fit(buf, at, limit, blksz, level, MAXIN, hres)
                         covered = hres[0]
                     else:
-                        comp = deflate_fit(buf, at, len(buf), blksz, level, MAXIN, hres)
+                        comp = deflate_fit(buf, at, limit, blksz, level, MAXIN, hres)
                         covered = hres[0]
                 kind: int = 0
                 if covered > blksz:
@@ -846,6 +849,10 @@ def erofs_file_verify(image: str, srcdir: str, jobs: int = 1, tree: str = "", ma
         if have != must:
             out.append(label + ": extended attributes differ")
         if nd.kind == "file":
+            if nd.size % img.blksz != 0 and (ino.layout == 1 or ino.layout == 3):
+                _zload(img, ino)
+                if len(ino.zheads) > 0 and ino.zheads[len(ino.zheads) - 1].kind != 0:
+                    out.append(label + ": compressed partial EOF may fail legacy Android kernel reads")
             if nd.size != want.fsize:
                 out.append(label + ": size " + str(nd.size) + " instead of " + str(want.fsize))
             else:
